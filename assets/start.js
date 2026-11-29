@@ -4,7 +4,7 @@
 const CF = window.CF;
 const host = document.querySelector('[data-cf-app]');
 if (!CF || !host || !CF.views.drop) return;
-// Werte aus der Adresse: ?room=123456, ?selftest=1
+// Werte aus der Adresse: ?selftest=1
 const params = {};
 new URLSearchParams(location.search).forEach((v, k) => { params[k] = v; });
 let cleanup = null;

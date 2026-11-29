@@ -8,7 +8,7 @@
  * Aufbau:
  *   1. Einstellungen und Datenbank (data/config.php, SQLite im WAL-Modus)
  *   2. Sprache, Kopfzeilen, Schutz (gleiche Herkunft, Tempo)
- *   3. Vermittlung (Lobby, Raum, Nachrichten)
+ *   3. Vermittlung (Lobby, Geräte, Nachrichten)
  *   4. Ablauf einer Anfrage (dropMain)
  */
 defined('DROP_VERSION') || exit;
@@ -16,7 +16,6 @@ defined('DROP_VERSION') || exit;
 const DROP_TTL = 60;          // so lange bleibt ein Gerät ohne Lebenszeichen gespeichert, so lange wartet eine Nachricht
 const DROP_FRESH = 25;        // nur wer sich in dieser Zeit gemeldet hat, wird anderen gezeigt (geschlossene Seiten verschwinden so schnell)
 const DROP_MAX_LOBBY = 24;    // Geräte hinter einer Adresse
-const DROP_MAX_ROOM = 12;     // Geräte in einem Raum
 const DROP_MAX_PEERS = 3000;  // Geräte insgesamt
 const DROP_MAX_QUEUE = 80;    // wartende Nachrichten pro Empfänger
 const DROP_MAX_BODY = 6000;   // Zeichen pro Nachricht (ein Angebot hat etwa 1000)
@@ -81,21 +80,22 @@ function dropDb(): PDO
         $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
         $pdo->exec('PRAGMA busy_timeout = 5000');
         $pdo->exec('PRAGMA synchronous = NORMAL');
-        if ((int)$pdo->query('PRAGMA user_version')->fetchColumn() < 1) {
+        if ((int)$pdo->query('PRAGMA user_version')->fetchColumn() < 2) {
             // WAL: mehrere Aufrufe gleichzeitig, ohne sich zu blockieren. Geht das Dateisystem nicht mit, bleibt es beim Standard.
             try { $pdo->query('PRAGMA journal_mode = WAL')->fetchAll(); } catch (Throwable $e) {}
             $pdo->beginTransaction();
-            // Wer gerade da ist: lobby = Prüfsumme der Adresse mit Tages-Salz, room = Raum-Code
-            $pdo->exec("CREATE TABLE IF NOT EXISTS peers (id TEXT PRIMARY KEY, lobby TEXT NOT NULL, room TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '',
-                dev TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL)");
+            // Stand 1 (bis Drop 1.1) kannte noch Räume. Hier liegt nur Flüchtiges, darum einfach neu anlegen.
+            $pdo->exec('DROP TABLE IF EXISTS peers');
+            // Wer gerade da ist: lobby = Prüfsumme der Adresse mit Tages-Salz, ep = Kennzeichen des Seitenaufrufs (neu bei jedem Laden)
+            $pdo->exec("CREATE TABLE peers (id TEXT PRIMARY KEY, lobby TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', dev TEXT NOT NULL DEFAULT '',
+                ep TEXT NOT NULL DEFAULT '', seen INTEGER NOT NULL)");
             $pdo->exec('CREATE INDEX IF NOT EXISTS peers_lobby ON peers (lobby)');
-            $pdo->exec('CREATE INDEX IF NOT EXISTS peers_room ON peers (room)');
             // Nachrichten für den Verbindungsaufbau, bis der Empfänger sie abholt
             $pdo->exec('CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY AUTOINCREMENT, dst TEXT NOT NULL, src TEXT NOT NULL, body TEXT NOT NULL, at INTEGER NOT NULL)');
             $pdo->exec('CREATE INDEX IF NOT EXISTS signals_dst ON signals (dst)');
             // Tempo-Bremse: Zähler pro Adresse (nur als Prüfsumme) und Zeitfenster
             $pdo->exec('CREATE TABLE IF NOT EXISTS rate (k TEXT PRIMARY KEY, n INTEGER NOT NULL, at INTEGER NOT NULL)');
-            $pdo->exec('PRAGMA user_version = 1');
+            $pdo->exec('PRAGMA user_version = 2');
             $pdo->commit();
         }
     } catch (PDOException $e) {
@@ -236,17 +236,21 @@ function dropLobby(string $ip, ?int $now = null): string
     return substr(hash('sha256', 'drop|' . $net . '|' . gmdate('Y-m-d', $now ?? time()) . '|' . dropSecret()), 0, 32);
 }
 
-/** Schlüssel zu einer Geräte-Kennung. Der Server merkt sich nichts dazu: Er rechnet nach, ob die Kennung von ihm stammt. */
-function dropKey(string $id): string
+/**
+ * Kennung eines Geräts: Der Browser würfelt einmal ein geheimes Token und merkt es sich, der Server rechnet daraus die Kennung aus.
+ * Dasselbe Gerät hat so immer dieselbe Kennung (kein Doppelgänger nach dem Neuladen), und der Server muss sich dazu nichts merken.
+ * Andere Geräte sehen nur die Kennung, nie das Token. Ohne Token kann sich niemand als ein anderes Gerät ausgeben. '' = ungültiges Token.
+ */
+function dropId(string $tok): string
 {
-    return substr(hash_hmac('sha256', 'drop-peer|' . $id, dropSecret()), 0, 32);
+    if (!preg_match('/^[a-f0-9]{32,64}$/', $tok)) return '';
+    return substr(hash_hmac('sha256', 'drop-peer|' . $tok, dropSecret()), 0, 20);
 }
 
-/** Raum-Code aus der Eingabe: sechs Ziffern oder '' */
-function dropRoom(string $s): string
+/** Kennzeichen eines Seitenaufrufs aus der Eingabe: Kleinbuchstaben und Ziffern oder '' */
+function dropEp(string $s): string
 {
-    $s = preg_replace('/\D+/', '', $s) ?? '';
-    return strlen($s) === 6 ? $s : '';
+    return preg_match('/^[a-z0-9]{4,24}$/', $s) ? $s : '';
 }
 
 /** Altes wegräumen (bei jedem Aufruf): Geräte ohne Lebenszeichen und liegen gebliebene Nachrichten */
@@ -257,59 +261,33 @@ function dropCleanup(int $now): void
 }
 
 /**
- * Ein Lebenszeichen: Gerät eintragen oder auffrischen, Nachrichten abgeben, die eigenen abholen, Liste der anderen Geräte.
- * $d: id, key (leer beim ersten Mal), name, dev, room ('' = keiner, 'new' = neuen anlegen, sonst Code), send = [[to, body], …]
+ * Ein Lebenszeichen: Gerät eintragen oder auffrischen, Nachrichten abgeben, die eigenen abholen, Liste der anderen Geräte im selben Netzwerk.
+ * $d: tok (geheimes Token des Geräts), ep (Kennzeichen des Seitenaufrufs), name, dev, send = [[to, body], …]
  */
 function dropPoll(array $d, string $ip, ?int $now = null): array
 {
     $now = $now ?? time();
     dropCleanup($now);
-    $id = dropStr($d, 'id', 40);
-    $key = dropStr($d, 'key', 40);
-    $known = preg_match('/^[a-f0-9]{20}$/', $id) && hash_equals(dropKey($id), $key);
-    if (!$known) {
-        $id = bin2hex(random_bytes(10));
-        $key = dropKey($id);
-    }
+    $id = dropId(dropStr($d, 'tok', 80));
+    if ($id === '') throw new DropFail(dropT('Diese Seite ist veraltet. Bitte neu laden.'));
+    $ep = dropEp(dropStr($d, 'ep', 30));
     $lobby = dropLobby($ip, $now);
     $name = trim(preg_replace('/[\x00-\x1f\x7f]+/u', ' ', dropStr($d, 'name', 40)) ?? '');
     $dev = trim(preg_replace('/[\x00-\x1f\x7f]+/u', ' ', dropStr($d, 'dev', 40)) ?? '');
-    $row = dropQ('SELECT room FROM peers WHERE id = ?', [$id])->fetch();
-    $wish = dropStr($d, 'room', 10);
-    $room = '';
-    $roomErr = '';
-    if ($wish === 'new') {
-        // Hat das Gerät schon einen Raum (die Antwort auf „neu“ ging verloren), bleibt es dabei
-        $room = $row && $row['room'] !== '' ? $row['room'] : '';
-        for ($i = 0; $room === '' && $i < 20; $i++) {
-            $c = (string)random_int(100000, 999999);
-            if (!dropQ('SELECT 1 FROM peers WHERE room = ? LIMIT 1', [$c])->fetch()) $room = $c;
-        }
-    } elseif ($wish !== '') {
-        $room = dropRoom($wish);
-        if ($room === '') $roomErr = 'code';
-        elseif ((!$row || $row['room'] !== $room) && (int)dropQ('SELECT COUNT(*) FROM peers WHERE room = ? AND id <> ?', [$room, $id])->fetchColumn() >= DROP_MAX_ROOM) {
-            $room = '';
-            $roomErr = 'full';
-        }
-    }
-    if (!$row) {
+    if (!dropQ('SELECT 1 FROM peers WHERE id = ?', [$id])->fetch()) {
         if ((int)dropQ('SELECT COUNT(*) FROM peers WHERE lobby = ?', [$lobby])->fetchColumn() >= DROP_MAX_LOBBY)
             throw new DropFail(dropT('Aus diesem Netzwerk sind gerade zu viele Geräte angemeldet. Bitte in einer Minute noch einmal versuchen.'));
         if ((int)dropQ('SELECT COUNT(*) FROM peers')->fetchColumn() >= DROP_MAX_PEERS)
             throw new DropFail(dropT('Gerade ist zu viel los. Bitte in einer Minute noch einmal versuchen.'));
     }
-    dropQ('INSERT INTO peers (id, lobby, room, name, dev, seen) VALUES (?, ?, ?, ?, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET lobby = excluded.lobby, room = excluded.room, name = excluded.name, dev = excluded.dev, seen = excluded.seen',
-        [$id, $lobby, $room, $name, $dev, $now]);
+    dropQ('INSERT INTO peers (id, lobby, name, dev, ep, seen) VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET lobby = excluded.lobby, name = excluded.name, dev = excluded.dev, ep = excluded.ep, seen = excluded.seen',
+        [$id, $lobby, $name, $dev, $ep, $now]);
 
-    // Die anderen: gleiche Lobby (selbes Netzwerk) oder gleicher Raum, und nur wer sich vor Kurzem gemeldet hat
+    // Die anderen: gleiche Lobby (selbes Netzwerk), und nur wer sich vor Kurzem gemeldet hat
     $peers = [];
-    $st = $room !== ''
-        ? dropQ('SELECT id, lobby, room, name, dev FROM peers WHERE (lobby = ? OR room = ?) AND id <> ? AND seen >= ? ORDER BY id LIMIT 40', [$lobby, $room, $id, $now - DROP_FRESH])
-        : dropQ('SELECT id, lobby, room, name, dev FROM peers WHERE lobby = ? AND id <> ? AND seen >= ? ORDER BY id LIMIT 40', [$lobby, $id, $now - DROP_FRESH]);
-    foreach ($st->fetchAll() as $p) {
-        $peers[$p['id']] = ['id' => $p['id'], 'name' => $p['name'], 'dev' => $p['dev'], 'via' => $p['lobby'] === $lobby ? 'lan' : 'room'];
+    foreach (dropQ('SELECT id, name, dev, ep FROM peers WHERE lobby = ? AND id <> ? AND seen >= ? ORDER BY id LIMIT 40', [$lobby, $id, $now - DROP_FRESH])->fetchAll() as $p) {
+        $peers[$p['id']] = ['id' => $p['id'], 'name' => $p['name'], 'dev' => $p['dev'], 'ep' => $p['ep']];
     }
 
     // Nachrichten abgeben: nur an Geräte, die man auch sieht, und nur solange deren Postfach nicht voll ist
@@ -332,15 +310,20 @@ function dropPoll(array $d, string $ip, ?int $now = null): array
     }
     if ($last > 0) dropQ('DELETE FROM signals WHERE dst = ? AND id <= ?', [$id, $last]);
 
-    return ['id' => $id, 'key' => $key, 'room' => $room, 'roomErr' => $roomErr, 'peers' => array_values($peers), 'signals' => $signals, 'ttl' => DROP_TTL];
+    return ['id' => $id, 'peers' => array_values($peers), 'signals' => $signals, 'ttl' => DROP_TTL];
 }
 
-/** Abmelden: Gerät und alles, was für es oder von ihm noch wartet, sofort löschen */
+/**
+ * Abmelden: Gerät und alles, was für es oder von ihm noch wartet, sofort löschen. Geht nur mit dem Token des Geräts.
+ * Mit ep gilt die Abmeldung nur für diesen Seitenaufruf: Beim Neuladen kommt sie manchmal erst nach dem ersten Lebenszeichen
+ * der neuen Seite an und darf die dann nicht wieder austragen.
+ */
 function dropLeave(array $d): void
 {
-    $id = dropStr($d, 'id', 40);
-    if (!preg_match('/^[a-f0-9]{20}$/', $id) || !hash_equals(dropKey($id), dropStr($d, 'key', 40))) return;
-    dropQ('DELETE FROM peers WHERE id = ?', [$id]);
+    $id = dropId(dropStr($d, 'tok', 80));
+    if ($id === '') return;
+    $ep = dropEp(dropStr($d, 'ep', 30));
+    if (dropQ("DELETE FROM peers WHERE id = ? AND (ep = ? OR ? = '')", [$id, $ep, $ep])->rowCount() < 1) return;
     dropQ('DELETE FROM signals WHERE dst = ? OR src = ?', [$id, $id]);
 }
 

@@ -6,7 +6,8 @@
  *   SHOTS=1 OUT=/tmp/drop node tests/browser.js      (mit Bildschirmfotos)
  *
  * 1. Selbsttest der Seite (?selftest=1): zwei Geräte auf einer Seite, echte Vermittlung, 2 MB mit Prüfsumme.
- * 2. Zwei getrennte Browser (Handy 390×844 und Rechner 1920×1080): finden sich, Neuladen ohne Doppelgänger, Datei hin, Text zurück, Ablehnen, Raum mit QR-Code.
+ * 2. Zwei getrennte Browser (Handy 390×844 und Rechner 1920×1080): finden sich ohne Code, Neuladen ohne Doppelgänger, fester Name,
+ *    Datei hin, Text zurück, Einfügen, Ablehnen, zweiter Tab.
  * 3. Aufbau der Seite: nichts ragt über den Rand, Knöpfe sind groß genug.
  */
 const { chromium } = require('playwright');
@@ -115,22 +116,41 @@ async function layout(pg, name) {
   await P.waitForSelector('.drop-peer.is-open', { timeout: 40000 });
   await D.waitForSelector('.drop-peer.is-open', { timeout: 40000 });
   check('Handy und Rechner finden sich von selbst (selbe Adresse)', true);
-  check('Kachel am Rechner: Gerätename und „Im selben WLAN“', /iPhone \/ Safari/.test(await D.textContent('.drop-peer.is-open')) && /Im selben WLAN/.test(await D.textContent('.drop-peer.is-open .badge')), (await D.textContent('.drop-peer.is-open')).slice(0, 60));
+  check('Kachel am Rechner: Gerätename', /iPhone \/ Safari/.test(await D.textContent('.drop-peer.is-open')), (await D.textContent('.drop-peer.is-open')).slice(0, 60));
+  check('Reiner WLAN-Fokus: kein Raum, kein Code, kein QR-Code auf der Seite', (await D.$('.drop-room, .drop-code, .drop-qr')) === null && !/Raum|QR/.test(await D.textContent('.dropapp')) && /im selben WLAN/.test(await D.textContent('.drop-status')));
   check('Kachel am Handy: Rechner erkannt', /PC \/ Chrome|Mac \/ Chrome/.test(await P.textContent('.drop-peer.is-open')), (await P.textContent('.drop-peer.is-open')).slice(0, 60));
   await layout(P, 'handy-geraet');
   await layout(D, 'rechner-geraet');
 
   // Neu laden (am Handy passiert das ständig): Das Gerät behält seine Kennung, es bleibt kein Doppelgänger zurück
   const nameP = await P.textContent('.drop-me__name');
-  check('Ohne Konto: zufälliger Name, nicht änderbar', /^\S+ \S+$/.test(nameP) && (await P.$('.drop-me button')) === null, nameP);
-  await P.reload();
+  check('Erster Besuch: zufälliger Name mit Stift zum Ändern', /^\S+ \S+$/.test(nameP) && (await P.$('.drop-me .ibtn')) !== null, nameP);
+  const tiles = pg => pg.evaluate(() => document.querySelectorAll('.drop-peer').length);
+  let most = 1;
+  const t0 = Date.now();
+  for (let i = 0; i < 3; i++) {
+    await P.reload();
+    // Solange das Handy neu lädt, darf am Rechner nie mehr als eine Kachel stehen
+    for (let k = 0; k < 12; k++) { most = Math.max(most, await tiles(D)); await D.waitForTimeout(50); }
+  }
   await P.waitForSelector('.drop-peer.is-open', { timeout: 40000 });
+  await D.waitForSelector('.drop-peer.is-open', { timeout: 40000 });
+  const back = Date.now() - t0;
+  for (let k = 0; k < 20; k++) { most = Math.max(most, await tiles(D)); await D.waitForTimeout(100); }
+  check('Dreimal neu laden: Rechner sieht das Handy nie doppelt', most === 1 && (await tiles(D)) === 1, 'höchstens ' + most + ' Kacheln, wieder verbunden nach ' + back + ' ms');
+  check('Dreimal neu laden: Handy sieht sich nicht selbst, Name bleibt', (await tiles(P)) === 1 && (await P.textContent('.drop-me__name')) === nameP);
+
+  // Fester Gerätename: einmal ändern, bleibt nach dem Neuladen und steht sofort beim anderen Gerät
+  await P.click('.drop-me .ibtn');
+  await P.fill('.dialog input', 'Handy von Anna');
+  await P.click('.dialog .btn-primary');
+  await D.waitForFunction(() => /Handy von Anna/.test((document.querySelector('.drop-peer') || {}).textContent || ''), null, { timeout: 15000 });
+  check('Name ändern: steht sofort am Rechner', true);
   await P.reload();
   await P.waitForSelector('.drop-peer.is-open', { timeout: 40000 });
   await D.waitForSelector('.drop-peer.is-open', { timeout: 40000 });
-  await D.waitForTimeout(1500);
-  check('Nach zweimal Neuladen: Rechner sieht das Handy genau einmal', (await D.$$('.drop-peer')).length === 1, (await D.$$('.drop-peer')).length + ' Kacheln');
-  check('Nach zweimal Neuladen: Handy sieht sich nicht selbst, Name bleibt', (await P.$$('.drop-peer')).length === 1 && (await P.textContent('.drop-me__name')) === nameP, (await P.$$('.drop-peer')).length + ' Kacheln');
+  check('Name bleibt nach dem Neuladen gespeichert', (await P.textContent('.drop-me__name')) === 'Handy von Anna' && /Handy von Anna/.test(await D.textContent('.drop-peer')) && (await tiles(D)) === 1);
+  await layout(P, 'handy-name');
 
   // Datei vom Rechner zum Handy: 5 MB, am Handy annehmen
   const data = crypto.randomBytes(5 * 1024 * 1024);
@@ -226,18 +246,38 @@ async function layout(pg, name) {
   check('Rechner: ein Klick kopiert in die Zwischenablage', (await D.evaluate(() => navigator.clipboard.readText())) === 'https://example.org/weg?x=1');
   await layout(D, 'rechner-text');
 
-  // Raum mit Code und QR-Code
-  await D.click('.drop-room .btn-primary');
-  await D.waitForSelector('.drop-code');
-  const code = (await D.textContent('.drop-code')).replace(/\D/g, '');
-  check('Raum: sechs Ziffern, QR-Code gezeichnet, Adresse trägt den Raum', /^\d{6}$/.test(code) && (await D.$('.drop-qr svg')) !== null && D.url().includes('?room=' + code), code);
-  await layout(D, 'rechner-raum');
-  if (SHOTS) await D.screenshot({ path: OUT + 'rechner-1920.png' });
-  await P.goto(URL_TOOL + '?room=' + code);
+  // Einfügen am Rechner (Strg+V außerhalb eines Eingabefelds): Text aus der Zwischenablage geht direkt ans Handy
+  await D.evaluate(() => navigator.clipboard.writeText('Aus der Zwischenablage'));
+  await D.click('.drop-sec h2');
+  await D.keyboard.press('Control+V');
+  await P.waitForFunction(() => Array.from(document.querySelectorAll('.drop-text')).some(e => e.textContent === 'Aus der Zwischenablage'), null, { timeout: 15000 });
+  check('Einfügen am Rechner schickt den Text ans Handy', true);
+
+  // Display-Sperre am Handy: Seite verschwindet im Hintergrund und kommt zurück, die Verbindung wird geprüft und steht
+  await P.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); document.dispatchEvent(new Event('visibilitychange')); });
+  await P.waitForTimeout(500);
+  await P.evaluate(() => { Object.defineProperty(document, 'hidden', { configurable: true, get: () => false }); document.dispatchEvent(new Event('visibilitychange')); });
+  await P.waitForTimeout(1500);
+  check('Zurück aus dem Hintergrund: Verbindung geprüft, steht weiter', (await P.$('.drop-peer.is-open')) !== null && (await D.$('.drop-peer.is-open')) !== null);
+
+  // Zweiter Tab im selben Browser: ein Browser ist ein Gerät. Der neue Tab übernimmt, der alte tritt zurück, am Handy bleibt genau eine Kachel.
+  const D2 = await desk.newPage();
+  watch(D2, errs);
+  await D2.goto(URL_TOOL);
+  await D.waitForSelector('.drop-other', { timeout: 15000 });
+  await D2.waitForSelector('.drop-peer.is-open', { timeout: 40000 });
   await P.waitForSelector('.drop-peer.is-open', { timeout: 40000 });
-  check('Handy: Einladungslink führt in den Raum', (await P.textContent('.drop-code')).replace(/\D/g, '') === code);
-  await layout(P, 'handy-raum');
-  if (SHOTS) await P.screenshot({ path: OUT + 'handy-390.png' });
+  await P.waitForTimeout(1000);
+  check('Zweiter Tab: der neue übernimmt, der alte zeigt „Hier weitermachen“', /anderen Tab/.test(await D.textContent('.drop-other')) && (await D2.$('.drop-other')) === null);
+  check('Zweiter Tab: am Handy bleibt genau ein Rechner', (await tiles(P)) === 1, (await tiles(P)) + ' Kacheln');
+  await layout(D, 'rechner-anderer-tab');
+  await D.click('.drop-other .btn-primary');
+  await D2.waitForSelector('.drop-other', { timeout: 15000 });
+  await D.waitForSelector('.drop-peer.is-open', { timeout: 40000 });
+  await P.waitForSelector('.drop-peer.is-open', { timeout: 40000 });
+  check('„Hier weitermachen“ holt die Verbindung zurück in den alten Tab', (await tiles(P)) === 1 && (await tiles(D)) === 1);
+  await D2.close();
+  if (SHOTS) { await D.screenshot({ path: OUT + 'rechner-1920.png' }); await P.screenshot({ path: OUT + 'handy-390.png' }); }
 
   // Dunkles Design
   await D.emulateMedia({ colorScheme: 'dark' });
