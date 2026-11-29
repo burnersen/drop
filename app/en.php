@@ -8,6 +8,7 @@ return [
     'Die Datenbank lässt sich nicht öffnen. Bitte die Schreibrechte im Ordner data/ prüfen.' => 'The database cannot be opened. Please check the permissions of the folder data/.',
     'Aus diesem Netzwerk sind gerade zu viele Geräte angemeldet. Bitte in einer Minute noch einmal versuchen.' => 'Too many devices from this network are signed in right now. Please try again in a minute.',
     'Gerade ist zu viel los. Bitte in einer Minute noch einmal versuchen.' => 'Too busy right now. Please try again in a minute.',
+    'Diese Seite ist veraltet. Bitte neu laden.' => 'This page is out of date. Please reload.',
     'Unbekannte Aktion.' => 'Unknown action.',
     'Diese Anfrage kam nicht von der Seite selbst.' => 'This request did not come from the page itself.',
     'Das waren zu viele Anfragen in kurzer Zeit. Bitte einen Moment warten.' => 'Too many requests in a short time. Please wait a moment.',

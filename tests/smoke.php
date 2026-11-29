@@ -89,29 +89,37 @@ foreach (array_unique($am[1]) as $asset) {
     [$st, $ab] = req($base . $asset);
     check('Datei ' . $asset . ' wird ausgeliefert', $st === 200 && strlen($ab) > 100, (string)$st);
 }
-check('Seite: alle Skripte und Stile gefunden', count(array_unique($am[1])) >= 8, (string)count(array_unique($am[1])));
+check('Seite: alle Skripte und Stile gefunden, kein QR-Code-Skript mehr', count(array_unique($am[1])) >= 7 && strpos($body, 'qr.js') === false, (string)count(array_unique($am[1])));
 
 check('data/: angelegt mit Sperre und Datenbank im WAL-Modus', is_file($work . '/data/.htaccess') && is_file($work . '/data/config.php'));
 [$st] = req($base . 'app/lib.php');
 [, $lb] = req($base . 'app/lib.php');
 check('PHP-Dateien in app/ geben direkt aufgerufen nichts preis', $lb === '', substr($lb, 0, 40));
 
-[$st, $r] = api($base, 'poll', ['name' => 'A', 'dev' => 'Test', 'room' => 'new'], []);
-check('Vermittlung: ohne Angabe der Herkunft (altes Gerät) erlaubt', $st === 200 && ($r['ok'] ?? false) === true, (string)$st);
-[$st, $r2] = api($base, 'poll', ['name' => 'X'], ['Sec-Fetch-Site: cross-site']);
+$ta = bin2hex(random_bytes(16));
+$tb = bin2hex(random_bytes(16));
+[$st, $r] = api($base, 'poll', ['tok' => $ta, 'ep' => 'epa1', 'name' => 'A', 'dev' => 'Test'], []);
+check('Vermittlung: ohne Angabe der Herkunft (altes Gerät) erlaubt', $st === 200 && ($r['ok'] ?? false) === true && (bool)preg_match('/^[a-f0-9]{20}$/', $r['id'] ?? ''), (string)$st);
+[$st, $r2] = api($base, 'poll', ['tok' => $tb, 'name' => 'X'], ['Sec-Fetch-Site: cross-site']);
 check('Vermittlung: fremde Seite wird abgewiesen', $st === 403 && ($r2['ok'] ?? null) === false, (string)$st);
 [$st] = req($base . '?api=poll');
 check('Vermittlung: nur per POST', $st === 403, (string)$st);
 [$st] = api($base, 'gibtsnicht', []);
 check('Vermittlung: unbekannte Aktion', $st === 404, (string)$st);
-[$st, $b] = api($base, 'poll', ['name' => 'B', 'dev' => 'Test', 'room' => $r['room'] ?? '']);
-check('Vermittlung: zweites Gerät sieht das erste', $st === 200 && count($b['peers'] ?? []) === 1 && ($b['peers'][0]['id'] ?? '') === ($r['id'] ?? '-') && ($b['room'] ?? '') === ($r['room'] ?? '-'));
-api($base, 'poll', ['id' => $b['id'], 'key' => $b['key'], 'room' => $b['room'], 'send' => [[$r['id'], '{"t":"hello"}']]]);
-[, $a2] = api($base, 'poll', ['id' => $r['id'], 'key' => $r['key'], 'room' => $r['room']]);
+[$st, $r3] = api($base, 'poll', ['name' => 'ohne Token']);
+check('Vermittlung: ohne Token keine Kennung', $st === 200 && ($r3['ok'] ?? null) === false && !isset($r3['id']), (string)$st);
+[$st, $b] = api($base, 'poll', ['tok' => $tb, 'ep' => 'epb1', 'name' => 'B', 'dev' => 'Test']);
+check('Vermittlung: zweites Gerät im selben Netz sieht das erste sofort, ohne Code', $st === 200 && count($b['peers'] ?? []) === 1 && ($b['peers'][0]['id'] ?? '') === ($r['id'] ?? '-') && ($b['peers'][0]['ep'] ?? '') === 'epa1');
+[, $b2] = api($base, 'poll', ['tok' => $tb, 'ep' => 'epb2', 'name' => 'B', 'dev' => 'Test', 'send' => [[$r['id'], '{"t":"hello"}']]]);
+[, $a2] = api($base, 'poll', ['tok' => $ta, 'ep' => 'epa1']);
 check('Vermittlung: Nachricht kommt beim anderen Gerät an', ($a2['signals'] ?? []) === [[$b['id'], '{"t":"hello"}']]);
-api($base, 'leave', ['id' => $b['id'], 'key' => $b['key']]);
-[, $a3] = api($base, 'poll', ['id' => $r['id'], 'key' => $r['key'], 'room' => $r['room']]);
-check('Vermittlung: nach dem Abmelden ist das Gerät weg', ($a3['peers'] ?? null) === []);
+check('Vermittlung: nach dem Neuladen dieselbe Kennung, kein zweites Gerät', ($b2['id'] ?? '') === $b['id'] && count($a2['peers'] ?? []) === 1 && ($a2['peers'][0]['ep'] ?? '') === 'epb2');
+api($base, 'leave', ['tok' => $tb, 'ep' => 'epb1']);
+[, $a3] = api($base, 'poll', ['tok' => $ta, 'ep' => 'epa1']);
+check('Vermittlung: Abmeldung der alten Seite lässt die neu geladene stehen', count($a3['peers'] ?? []) === 1);
+api($base, 'leave', ['tok' => $tb, 'ep' => 'epb2']);
+[, $a4] = api($base, 'poll', ['tok' => $ta, 'ep' => 'epa1']);
+check('Vermittlung: nach dem Abmelden ist das Gerät weg', ($a4['peers'] ?? null) === []);
 $log = is_file($work . '/php.log') ? trim((string)file_get_contents($work . '/php.log')) : '';
 check('Keine PHP-Fehler oder Warnungen', $log === '', substr($log, 0, 300));
 

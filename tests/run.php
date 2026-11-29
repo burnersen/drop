@@ -4,7 +4,7 @@
  *
  *   php tests/run.php
  *
- * Geprüft wird die Vermittlung: Lobby (IPv4, IPv6 /64, Tages-Salz), Raum, Nachrichten, Grenzen gegen Fluten, Aufräumen, Tempo,
+ * Geprüft wird die Vermittlung: Lobby (IPv4, IPv6 /64, Tages-Salz), Kennung aus dem Token, Neuladen ohne Doppelgänger, Nachrichten, Grenzen gegen Fluten, Aufräumen, Tempo,
  * dazu dass jeder Text der App eine englische Fassung hat.
  */
 if (PHP_SAPI !== 'cli') { http_response_code(404); exit; }
@@ -47,32 +47,51 @@ check('Lobby wechselt jeden Tag und enthält die Adresse nicht', dropLobby('203.
     && strpos((string)file_get_contents(DROP_DATA . '/' . $cfg['db']), '203.0.113') === false);
 
 /* ---------- Vermittlung ---------- */
-$a = dropPoll(['name' => "Anna\x07", 'dev' => 'iPhone / Safari', 'room' => 'new'], '203.0.113.7', $t0);
-check('Erstes Lebenszeichen gibt Kennung, Schlüssel und Raum', (bool)preg_match('/^[a-f0-9]{20}$/', $a['id']) && $a['key'] === dropKey($a['id']) && (bool)preg_match('/^\d{6}$/', $a['room']) && $a['peers'] === []);
-$b = dropPoll(['name' => 'Ben', 'dev' => 'Windows PC / Chrome'], '203.0.113.7', $t0 + 1);
-same('Zweites Gerät hinter derselben Adresse sieht das erste (ohne Steuerzeichen im Namen)', [['id' => $a['id'], 'name' => 'Anna', 'dev' => 'iPhone / Safari', 'via' => 'lan']], $b['peers']);
-$c = dropPoll(['name' => 'Cem'], '198.51.100.9', $t0 + 1);
+$tA = str_repeat('a1', 16);
+$tB = str_repeat('b2', 16);
+$tC = str_repeat('c3', 16);
+$A = ['tok' => $tA, 'ep' => 'epa1', 'name' => "Anna\x07", 'dev' => 'iPhone / Safari'];
+$B = ['tok' => $tB, 'ep' => 'epb1', 'name' => 'Ben', 'dev' => 'Windows PC / Chrome'];
+$C = ['tok' => $tC, 'ep' => 'epc1', 'name' => 'Cem'];
+$a = dropPoll($A, '203.0.113.7', $t0);
+check('Erstes Lebenszeichen gibt die Kennung, errechnet aus dem Token, ohne Schlüssel und ohne Raum', (bool)preg_match('/^[a-f0-9]{20}$/', $a['id']) && $a['id'] === dropId($tA)
+    && strpos($a['id'], substr($tA, 0, 8)) === false && $a['peers'] === [] && !isset($a['key']) && !isset($a['room']));
+$b = dropPoll($B, '203.0.113.7', $t0 + 1);
+same('Zweites Gerät hinter derselben Adresse sieht das erste sofort, ohne Code (ohne Steuerzeichen im Namen)', [['id' => $a['id'], 'name' => 'Anna', 'dev' => 'iPhone / Safari', 'ep' => 'epa1']], $b['peers']);
+$c = dropPoll($C, '198.51.100.9', $t0 + 1);
 check('Fremde Adresse sieht niemanden', $c['peers'] === []);
-$c = dropPoll(['id' => $c['id'], 'key' => $c['key'], 'name' => 'Cem', 'room' => $a['room']], '198.51.100.9', $t0 + 2);
-same('Mit Raum-Code sieht das fremde Gerät den Raum, aber nicht die Lobby', [$a['id'] => 'room'], array_column($c['peers'], 'via', 'id'));
-same('Falscher Raum-Code', 'code', dropPoll(['id' => $c['id'], 'key' => $c['key'], 'room' => '12ab'], '198.51.100.9', $t0 + 2)['roomErr']);
-$forged = dropPoll(['id' => $a['id'], 'key' => str_repeat('0', 32)], '192.0.2.99', $t0 + 2);
-check('Gefälschter Schlüssel: neue Kennung statt der fremden', $forged['id'] !== $a['id']);
-dropPoll(['id' => $c['id'], 'key' => $c['key'], 'name' => 'Cem', 'room' => $a['room'], 'send' => [[$a['id'], '{"t":"offer"}'], [$b['id'], 'nicht sichtbar'], [$a['id'], str_repeat('x', DROP_MAX_BODY + 1)]]], '198.51.100.9', $t0 + 3);
-$a2 = dropPoll(['id' => $a['id'], 'key' => $a['key'], 'name' => 'Anna', 'room' => $a['room']], '203.0.113.7', $t0 + 4);
-same('Nachricht kommt an, aber nur bei sichtbaren Geräten und nicht zu groß', [[$c['id'], '{"t":"offer"}']], $a2['signals']);
-check('Abgeholt ist gelöscht', dropPoll(['id' => $a['id'], 'key' => $a['key'], 'room' => $a['room']], '203.0.113.7', $t0 + 5)['signals'] === [] && (int)dropQ('SELECT COUNT(*) FROM signals')->fetchColumn() === 0);
-for ($i = 0; $i < DROP_MAX_QUEUE + 20; $i++) dropPoll(['id' => $c['id'], 'key' => $c['key'], 'room' => $a['room'], 'send' => [[$a['id'], 'x']]], '198.51.100.9', $t0 + 6);
+check('Räume gibt es nicht mehr, ein Raum-Code öffnet nichts', dropPoll($C + ['room' => '123456'], '198.51.100.9', $t0 + 1)['peers'] === []
+    && array_column(dropPoll($A + ['room' => '123456'], '203.0.113.7', $t0 + 1)['peers'], 'id') === [$b['id']]);
+$A['ep'] = 'epa2';
+$a = dropPoll($A, '203.0.113.7', $t0 + 2);
+same('Neu laden: gleiches Token, gleiche Kennung, nur das Kennzeichen des Seitenaufrufs ist neu', [dropId($tA) => 'epa2'], array_column(dropPoll($B, '203.0.113.7', $t0 + 2)['peers'], 'ep', 'id'));
+same('Neu laden hinterlässt keinen Doppelgänger', 2, (int)dropQ('SELECT COUNT(*) FROM peers WHERE lobby = ?', [dropLobby('203.0.113.7', $t0)])->fetchColumn());
+dropLeave(['tok' => $tA, 'ep' => 'epa1']);
+check('Verspätete Abmeldung der alten Seite trägt die neu geladene nicht aus', (bool)dropQ('SELECT 1 FROM peers WHERE id = ?', [$a['id']])->fetch());
+$refused = 0;
+foreach ([[], ['tok' => 'kurz'], ['tok' => str_repeat('g', 32)], ['id' => $a['id'], 'key' => str_repeat('0', 32)]] as $bad) {
+    try { dropPoll($bad, '192.0.2.99', $t0 + 2); } catch (DropFail $e) { $refused++; }
+}
+same('Ohne gültiges Token gibt es keine Kennung', 4, $refused);
+check('Wer nur die Kennung eines Geräts kennt, kann sich nicht als dieses Gerät ausgeben', dropPoll(['tok' => $a['id'] . str_repeat('0', 12)], '203.0.113.7', $t0 + 2)['id'] !== $a['id']);
+dropLeave(['tok' => $a['id'] . str_repeat('0', 12)]);
+dropPoll($B + ['send' => [[$a['id'], '{"t":"offer"}'], [$c['id'], 'nicht sichtbar'], [$a['id'], str_repeat('x', DROP_MAX_BODY + 1)]]], '203.0.113.7', $t0 + 3);
+$a2 = dropPoll($A, '203.0.113.7', $t0 + 4);
+same('Nachricht kommt an, aber nur bei sichtbaren Geräten und nicht zu groß', [[$b['id'], '{"t":"offer"}']], $a2['signals']);
+check('Gerät in einem anderen Netz bekommt nichts', dropPoll($C, '198.51.100.9', $t0 + 4)['signals'] === []);
+check('Abgeholt ist gelöscht', dropPoll($A, '203.0.113.7', $t0 + 5)['signals'] === [] && (int)dropQ('SELECT COUNT(*) FROM signals')->fetchColumn() === 0);
+for ($i = 0; $i < DROP_MAX_QUEUE + 20; $i++) dropPoll($B + ['send' => [[$a['id'], 'x']]], '203.0.113.7', $t0 + 6);
 same('Postfach eines Geräts läuft nicht über', DROP_MAX_QUEUE, (int)dropQ('SELECT COUNT(*) FROM signals WHERE dst = ?', [$a['id']])->fetchColumn());
 $full = '';
-try { for ($i = 0; $i < DROP_MAX_LOBBY + 5; $i++) dropPoll([], '192.0.2.50', $t0 + 6); } catch (DropFail $e) { $full = $e->getMessage(); }
+try { for ($i = 0; $i < DROP_MAX_LOBBY + 5; $i++) dropPoll(['tok' => bin2hex(random_bytes(16))], '192.0.2.50', $t0 + 6); } catch (DropFail $e) { $full = $e->getMessage(); }
 check('Eine Adresse kann die Lobby nicht fluten', $full !== '' && (int)dropQ('SELECT COUNT(*) FROM peers WHERE lobby = ?', [dropLobby('192.0.2.50', $t0)])->fetchColumn() === DROP_MAX_LOBBY);
-check('Wer sich 25 Sekunden nicht meldet (Seite zu), wird nicht mehr gezeigt', dropPoll(['id' => $b['id'], 'key' => $b['key']], '203.0.113.7', $t0 + 5 + DROP_FRESH)['peers'] !== []
-    && dropPoll(['id' => $b['id'], 'key' => $b['key']], '203.0.113.7', $t0 + 7 + DROP_FRESH)['peers'] === []);
-dropLeave(['id' => $c['id'], 'key' => 'falsch']);
-check('Abmelden nur mit Schlüssel', (bool)dropQ('SELECT 1 FROM peers WHERE id = ?', [$c['id']])->fetch());
-dropLeave(['id' => $c['id'], 'key' => $c['key']]);
-check('Abmelden löscht Gerät und seine Nachrichten', !dropQ('SELECT 1 FROM peers WHERE id = ?', [$c['id']])->fetch() && !dropQ('SELECT 1 FROM signals WHERE src = ?', [$c['id']])->fetch());
+check('Wer sich 25 Sekunden nicht meldet (Seite zu), wird nicht mehr gezeigt', dropPoll($B, '203.0.113.7', $t0 + 5 + DROP_FRESH)['peers'] !== []
+    && dropPoll($B, '203.0.113.7', $t0 + 7 + DROP_FRESH)['peers'] === []);
+dropLeave(['tok' => 'falsch']);
+dropLeave(['tok' => $b['id'] . str_repeat('0', 12)]);
+check('Abmelden nur mit dem Token des Geräts', (bool)dropQ('SELECT 1 FROM peers WHERE id = ?', [$b['id']])->fetch());
+dropLeave(['tok' => $tB, 'ep' => 'epb1']);
+check('Abmelden löscht Gerät und seine Nachrichten', !dropQ('SELECT 1 FROM peers WHERE id = ?', [$b['id']])->fetch() && !dropQ('SELECT 1 FROM signals WHERE src = ?', [$b['id']])->fetch());
 dropCleanup($t0 + 40 + DROP_FRESH + DROP_TTL);
 check('Nach 60 Sekunden ohne Lebenszeichen ist alles weg', (int)dropQ('SELECT COUNT(*) FROM peers')->fetchColumn() === 0 && (int)dropQ('SELECT COUNT(*) FROM signals')->fetchColumn() === 0);
 
@@ -114,11 +133,20 @@ foreach (['assets/drop.js', 'assets/ui.js', 'assets/start.js'] as $f) {
     foreach ($m[1] as $s) if (!isset($keys[stripcslashes($s)]) && preg_match('/[a-zäöüß]/i', $s)) $miss[] = $s;
 }
 check('App: jeder Text hat eine englische Fassung', !$miss, implode(' | ', array_slice($miss, 0, 3)));
+// Ein einzelnes ' mitten in einem Text macht die ganze Datei unlesbar, dann bliebe die App still und leise deutsch
+$broken = [];
+foreach (explode("\n", (string)file_get_contents($root . '/assets/en.js')) as $i => $line) {
+    if (strncmp($line, "    '", 5) === 0 && !preg_match("~^    '(?:[^'\\\\]|\\\\.)*': '(?:[^'\\\\]|\\\\.)*',$~", $line)) $broken[] = 'Zeile ' . ($i + 1);
+}
+check('App: englische Texte sind gültiges JavaScript', $i > 50 && !$broken, implode(', ', $broken));
 
 /* ---------- Sicherheit: die Seite lädt nichts von fremden Servern, die App baut kein HTML aus fremden Texten ---------- */
 $page = (string)file_get_contents($root . '/app/page.php');
 check('Seite: keine eingebetteten Skripte oder Stile', !preg_match('~<script(?![^>]*(src=|type="application/json"))|<style|\sstyle=|\son[a-z]+=~i', $page));
-check('App: innerHTML nur für eigene SVGs', substr_count((string)file_get_contents($root . '/assets/drop.js'), 'innerHTML') === 1);
+check('App: kein innerHTML, fremde Texte werden nie zu HTML', substr_count((string)file_get_contents($root . '/assets/drop.js'), 'innerHTML') === 0);
+$all = '';
+foreach (['app/lib.php', 'app/page.php', 'app/en.php', 'assets/drop.js', 'assets/en.js', 'assets/drop.css', 'assets/start.js', 'assets/ui.js'] as $f) $all .= (string)file_get_contents($root . '/' . $f);
+check('Reiner WLAN-Fokus: keine Räume, Einladungslinks oder QR-Codes mehr im Code', !preg_match('~room|Raum|invite|Einladung|\\bqr\\b|QR-Code~i', $all) && !is_file($root . '/assets/qr.js'));
 
 // Aufräumen
 foreach ((array)glob(DROP_DATA . '/{,.}[!.]*', GLOB_BRACE) as $f) @unlink($f);

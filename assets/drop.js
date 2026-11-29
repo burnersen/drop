@@ -1,9 +1,9 @@
 /* Drop – Dateien und Texte direkt von Browser zu Browser (WebRTC, RTCDataChannel).
    Der eigene Server vermittelt nur den Verbindungsaufbau (app/lib.php: poll, leave). Dateien und Texte sieht er nie.
-   Dieselbe Datei läuft als Werkzeug in der „Suchmaschine“ (github.com/burnersen/suchmaschine), dort mit anderen Adressen.
+   Dieselbe Datei läuft als Werkzeug in der „Suchmaschine“ (github.com/burnersen/suchmaschine). Bis auf diese drei Zeilen ist sie dort gleich.
 
    Aufbau der Datei:
-     1. Helfer (Größen, Gerätename, Raum-Code)
+     1. Helfer (Größen, Gerätename, Speicherort)
      2. Engine: Vermittlung, Verbindungen, Übertragung. Kennt keine Oberfläche, meldet sich über opts.on(art, daten).
      3. Oberfläche (CF.views.drop, gestartet von start.js)
      4. Selbsttest (?selftest=1): zwei Engines auf einer Seite, echte Vermittlung, Testdatei mit Prüfsumme
@@ -11,11 +11,12 @@
    Protokoll im Datenkanal (geordnet, zuverlässig): Texte sind JSON-Steuernachrichten, Binärpakete sind Dateiinhalt.
      hi {name, dev} · text {id, text} · offer {id, files: [{name, size, type}]} · accept/decline/cancel {id}
      file {id, i} → Binärpakete zu je höchstens 16 KB → eof {id, i} · done {id} · ack {id, n} · fin {id}
+     ping {k} → pong {k}: lebt der Kanal noch? · bye: die Seite wird gerade geschlossen oder neu geladen
      part {k, i, n, d}: Stück einer Steuernachricht, die für ein Paket zu lang wäre */
 (function () {
 'use strict';
 const CF = window.CF;
-const { el, fill, btn, ibtn, T, input, msg, badge } = CF;
+const { el, fill, btn, ibtn, T, input, msg } = CF;
 
 /* ---------- 1. Helfer ---------- */
 
@@ -28,8 +29,12 @@ const ACK_EVERY = 256 * 1024;
 const CTL_MAX = 4000;             // Zeichen pro Steuernachricht, längere werden gestückelt (4000 Zeichen sind höchstens 12 KB)
 const TEXT_MAX = 200000;
 const FILES_MAX = 500;
-const ICE = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun.cloudflare.com:3478' }];
-const POLL_FAST = 1500, POLL_IDLE = 5000, POLL_HIDDEN = 15000;
+// Im selben WLAN finden sich die Geräte über ihre lokalen Adressen, ganz ohne fremde Server. Nur wenn das nach LOCAL_FIRST Millisekunden
+// nicht geklappt hat, hilft STUN als Rückfallnetz (verrät dem Browser seine öffentliche Adresse, Daten laufen darüber nie).
+const STUN = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun.cloudflare.com:3478' }];
+const LOCAL_FIRST = 4000;
+const PING_TIMEOUT = 4000;          // so lange darf die Antwort auf „lebst du noch?“ dauern
+const POLL_FAST = 1500, POLL_ALONE = 2000, POLL_IDLE = 5000, POLL_HIDDEN = 15000;   // ALONE: noch niemand da, ein neues Gerät soll sofort auftauchen
 const CONNECT_TIMEOUT = 40000;      // ein Gerät im Hintergrund meldet sich nur alle 15 Sekunden
 const FAST_FOR = 8000;              // so lange nach dem letzten Zeichen der Gegenseite wird schnell nachgefragt
 
@@ -47,11 +52,12 @@ function fmtLeft(sec) {
     const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
     return (h ? h + ':' + String(m).padStart(2, '0') : String(m)) + ':' + String(s).padStart(2, '0');
 }
-function cleanRoom(s) {
-    s = String(s || '').replace(/\D+/g, '');
-    return s.length === 6 ? s : '';
+/** Geheimes Token eines Geräts: 32 Hex-Zeichen aus dem Zufallsgenerator des Browsers. Der Server rechnet daraus die Kennung aus. */
+function newToken() {
+    const b = new Uint8Array(16);
+    crypto.getRandomValues(b);
+    return Array.from(b).map(x => x.toString(16).padStart(2, '0')).join('');
 }
-const showRoom = r => r.slice(0, 3) + ' ' + r.slice(3);
 /** Dateiname aus fremder Hand: keine Steuerzeichen, keine Pfade */
 function cleanName(s, max) {
     return cleanLabel(s, max || 200).replace(/[\\/]+/g, '_');
@@ -276,15 +282,14 @@ function pickDir() {
 /* ---------- 2. Engine ---------- */
 
 class Engine {
-    /** opts: name, dev, room ('' | 'new' | Code), on(art, daten), filter(peer) → nur mit diesen verbinden, autoAccept, api (für Tests) */
+    /** opts: name, dev, tok (gemerktes Token des Geräts), on(art, daten), filter(peer) → nur mit diesen verbinden, autoAccept, api (für Tests) */
     constructor(opts) {
         this.o = opts || {};
         this.name = this.o.name || '';
         this.dev = this.o.dev || '';
-        this.roomWish = this.o.room || '';
-        this.room = '';
-        this.id = this.o.id || '';     // Kennung vom letzten Mal (gleicher Tab, neu geladen): so bleibt kein Doppelgänger zurück
-        this.key = this.o.key || '';
+        this.tok = /^[a-f0-9]{32,64}$/.test(this.o.tok || '') ? this.o.tok : newToken();   // gleiches Token, gleiche Kennung: nie ein Doppelgänger
+        this.ep = CF.uid();            // Kennzeichen dieses Seitenaufrufs: daran merken die anderen, dass neu geladen wurde
+        this.id = '';                  // Kennung, die der Server aus dem Token errechnet
         this.peers = new Map();
         this.transfers = new Map();
         this.outbox = [];
@@ -297,7 +302,16 @@ class Engine {
         this.polls = 0;
         this.stats = { maxChunk: 0, chunks: 0 };
         this.api = this.o.api || CF.api;
-        this.onVis = () => { if (!document.hidden) this.kick(0); };
+        // Zurück aus dem Hintergrund (Display-Sperre, anderer Tab, andere App) oder wieder im Netz: sofort melden und Verbindungen prüfen
+        this.onVis = () => { if (!document.hidden) this.wakeUp(); };
+        this.onNet = () => this.wakeUp();
+    }
+
+    wakeUp() {
+        if (this.stopped) return;
+        this.fails = 0;
+        this.kick(0);
+        this.check();
     }
 
     emit(type, data) { try { if (this.o.on) this.o.on(type, data); } catch (e) { if (window.console) console.error(e); } }
@@ -306,6 +320,7 @@ class Engine {
         if (!this.stopped) return;
         this.stopped = false;
         document.addEventListener('visibilitychange', this.onVis);
+        window.addEventListener('online', this.onNet);
         this.kick(0);
     }
 
@@ -315,12 +330,16 @@ class Engine {
         this.stopped = true;
         clearTimeout(this.timer);
         document.removeEventListener('visibilitychange', this.onVis);
-        for (const p of this.peers.values()) { clearTimeout(p.retry); this.closePc(p); }
+        window.removeEventListener('online', this.onNet);
+        // „bye“ sagt den anderen sofort Bescheid (kommt meistens noch an), sonst merken sie es erst, wenn der Kanal abreißt
+        for (const p of this.peers.values()) { clearTimeout(p.retry); if (p.state === 'open') this.ctl(p, { t: 'bye' }); this.closePc(p); }
         this.peers.clear();
-        if (leave && this.id) {
+        if (leave) {
             const body = new URLSearchParams();
-            body.set('data', JSON.stringify({ id: this.id, key: this.key }));
-            const url = CF.apiUrl('leave');
+            body.set('csrf', CF.boot.csrf || '');
+            body.set('data', JSON.stringify({ tok: this.tok, ep: this.ep }));
+            // Eigenständiges Drop hat CF.apiUrl, in der Suchmaschine läuft der Aufruf über die Adresse des Werkzeugs
+            const url = CF.apiUrl ? CF.apiUrl('leave') : (CF.boot.base || './') + '?a=tools&tool=' + encodeURIComponent(CF.boot.tool || 'drop') + '&api=leave';
             // sendBeacon kommt auch beim Schließen der Seite noch an (wichtig am iPhone), sonst der normale Weg
             let sent = false;
             try { sent = !!navigator.sendBeacon && navigator.sendBeacon(url, body); } catch (e) { sent = false; }
@@ -334,11 +353,11 @@ class Engine {
     delay() {
         if (this.fails) return Math.min(20000, POLL_FAST * Math.pow(2, this.fails));
         if (this.outbox.length) return 200;
-        if (this.roomWish === 'new') return 300;
         // Antwortet die Gegenseite nicht (Seite im Hintergrund, Gerät weg), läuft der Versuch im langsamen Takt weiter
         const now = Date.now();
         for (const p of this.peers.values()) if (p.state === 'connecting' && now - p.fast < FAST_FOR) return POLL_FAST;
-        return document.hidden ? POLL_HIDDEN : POLL_IDLE;
+        if (document.hidden) return POLL_HIDDEN;
+        return this.peers.size ? POLL_IDLE : POLL_ALONE;
     }
 
     /** Nächstes Lebenszeichen spätestens in ms Millisekunden */
@@ -357,14 +376,11 @@ class Engine {
         this.busy = true;
         const send = this.outbox.splice(0, 24);
         try {
-            const r = await this.api('poll', { id: this.id, key: this.key, name: this.name, dev: this.dev, room: this.roomWish, send });
+            const r = await this.api('poll', { tok: this.tok, ep: this.ep, name: this.name, dev: this.dev, send });
             if (this.stopped) return;
             this.polls++;
-            if (r.id !== this.id) { this.id = r.id; this.key = r.key; this.emit('id', { id: r.id, key: r.key }); }
+            if (typeof r.id === 'string') this.id = r.id;
             if (typeof r.name === 'string' && r.name !== '') this.name = r.name;   // angemeldet: der Server setzt den Kontonamen
-            if (r.roomErr) { this.roomWish = ''; this.emit('roomerr', r.roomErr); }
-            else if (this.roomWish === 'new' && r.room) this.roomWish = r.room;
-            this.room = r.room || '';
             this.fails = 0;
             this.online = true;
             this.lastError = '';
@@ -389,11 +405,6 @@ class Engine {
         this.kick(150);   // kurz sammeln: mehrere ICE-Kandidaten gehen in einem Aufruf
     }
 
-    setRoom(wish) {
-        this.roomWish = wish;
-        this.kick(0);
-    }
-
     setName(name) {
         this.name = name;
         for (const p of this.peers.values()) if (p.state === 'open') this.ctl(p, { t: 'hi', name: this.name, dev: this.dev });
@@ -407,14 +418,23 @@ class Engine {
         for (const x of list) {
             if (!x || typeof x.id !== 'string' || x.id === this.id) continue;
             seen.add(x.id);
+            const ep = typeof x.ep === 'string' ? x.ep : '';
             let p = this.peers.get(x.id);
             if (!p) {
-                p = { id: x.id, state: 'new', tries: 0, chain: Promise.resolve(), outQ: [], parts: {}, name: '', dev: '', via: 'lan' };
+                p = { id: x.id, state: 'new', tries: 0, chain: Promise.resolve(), outQ: [], parts: {}, name: '', dev: '', ep };
                 this.peers.set(x.id, p);
+            }
+            // Neues Kennzeichen: Die Gegenseite hat neu geladen, die alte Verbindung ist tot. Sofort frisch anfangen statt auf den Abriss zu warten.
+            if (p.ep !== ep) {
+                p.ep = ep;
+                clearTimeout(p.retry);
+                p.retry = null;
+                this.sever(p);
+                p.state = 'new';
+                p.tries = 0;
             }
             // Solange der Kanal offen ist, zählt der Name, den das Gerät selbst genannt hat
             if (p.state !== 'open' || !p.hi) { p.name = cleanLabel(x.name); p.dev = cleanLabel(x.dev); }
-            p.via = x.via === 'room' ? 'room' : 'lan';
             const back = !p.listed;
             p.listed = true;
             if (back && p.state === 'failed') { p.state = 'new'; p.tries = 0; }
@@ -451,9 +471,11 @@ class Engine {
         setTimeout(() => { if (p.att === att && p.state === 'connecting' && this.peers.get(p.id) === p) this.lost(p); }, CONNECT_TIMEOUT);
     }
 
-    newPc(p, s) {
+    /** stun = auch die öffentliche Adresse erfragen (Rückfallnetz). Ohne bleibt alles im eigenen Netz. */
+    newPc(p, s, stun) {
         this.closePc(p);
-        const pc = new RTCPeerConnection({ iceServers: ICE });
+        const pc = new RTCPeerConnection({ iceServers: stun ? STUN : [] });
+        p.viaStun = !!stun;
         p.pc = pc;
         p.s = s;
         p.ice = [];
@@ -467,7 +489,11 @@ class Engine {
             this.note(p.diag.here, e.candidate.candidate);
             this.signal(p.id, { t: 'ice', s, c: e.candidate.toJSON() });
         };
-        pc.onconnectionstatechange = () => { if (p.pc === pc && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) this.lost(p); };
+        pc.onconnectionstatechange = () => {
+            if (p.pc !== pc) return;
+            if (pc.connectionState === 'failed' || pc.connectionState === 'closed') this.lost(p);
+            else if (pc.connectionState === 'disconnected') this.probe(p, PING_TIMEOUT);   // wackelt: nachfragen statt eine halbe Minute zu warten
+        };
         return pc;
     }
 
@@ -488,11 +514,12 @@ class Engine {
 
     offer(p) {
         const s = CF.uid();
-        const pc = this.newPc(p, s);
+        const stun = !!p.stun;
+        const pc = this.newPc(p, s, stun);
         this.wire(p, pc.createDataChannel('drop', { ordered: true }));
         p.chain = p.chain.then(async () => {
             await pc.setLocalDescription(await pc.createOffer());
-            if (p.pc === pc) this.signal(p.id, { t: 'offer', s, sdp: pc.localDescription.sdp });
+            if (p.pc === pc) this.signal(p.id, { t: 'offer', s, sdp: pc.localDescription.sdp, stun: stun ? 1 : 0 });
         }).catch(() => { if (p.pc === pc) this.lost(p); });
     }
 
@@ -505,12 +532,13 @@ class Engine {
         p.fast = Date.now();
         if (m.t === 'hello') {
             // Die Gegenseite bittet um ein Angebot: neu anfangen, außer es läuft gerade ein frischer Versuch oder der Kanal steht
-            if (this.id < p.id && p.state !== 'open' && !(p.state === 'connecting' && p.pc)) { clearTimeout(p.retry); p.retry = null; this.offer(p); this.emit('state'); }
+            if (p.state === 'open') this.probe(p, 1500);   // drüben ist die Verbindung weg, hier sieht sie noch gut aus: kurz nachfragen
+            else if (this.id < p.id && !(p.state === 'connecting' && p.pc)) { clearTimeout(p.retry); p.retry = null; this.offer(p); this.emit('state'); }
         } else if (m.t === 'offer' && typeof m.sdp === 'string' && typeof m.s === 'string') {
             if (this.id < p.id && p.state === 'connecting' && p.pc) return;   // eigenes Angebot läuft schon
             clearTimeout(p.retry);
             p.retry = null;
-            const pc = this.newPc(p, m.s);
+            const pc = this.newPc(p, m.s, !!m.stun);
             pc.ondatachannel = e => { if (p.pc === pc) this.wire(p, e.channel); };
             p.chain = p.chain.then(async () => {
                 await pc.setRemoteDescription({ type: 'offer', sdp: m.sdp });
@@ -527,6 +555,8 @@ class Engine {
                 if (p.pc !== pc || pc.signalingState !== 'have-local-offer') return;
                 await pc.setRemoteDescription({ type: 'answer', sdp: m.sdp });
                 p.remote = true;
+                // Die Antwort ist da. Steht die Verbindung im eigenen Netz nicht nach ein paar Sekunden, noch einmal mit STUN anbieten.
+                if (!p.viaStun) setTimeout(() => { if (p.pc === pc && p.state === 'connecting' && !this.stopped) { p.stun = true; this.offer(p); } }, LOCAL_FIRST);
                 for (const c of p.ice.splice(0)) await pc.addIceCandidate(c).catch(() => { /* egal */ });
             }).catch(() => { if (p.pc === pc) this.lost(p); });
         } else if (m.t === 'ice' && m.c && p.pc && m.s === p.s) {
@@ -555,21 +585,44 @@ class Engine {
         if (ch.readyState === 'open') open();
     }
 
-    /** Verbindung weg oder nicht zustande gekommen: laufende Übertragungen beenden, ein paar Mal neu versuchen */
-    lost(p) {
-        const wasOpen = p.state === 'open';
-        if (!wasOpen && p.diag) p.why = { here: [...p.diag.here].sort().join(', '), there: [...p.diag.there].sort().join(', ') };
+    /** Leben die offenen Kanäle noch? Nach Display-Sperre oder Netzwechsel ist ein Kanal oft tot, ohne dass der Browser es gleich meldet. */
+    check() {
+        for (const p of [...this.peers.values()]) this.probe(p, PING_TIMEOUT);
+    }
+
+    /** Ein Gerät fragen, ob es noch da ist. Kommt in ms Millisekunden gar nichts zurück, gilt die Verbindung als verloren. */
+    probe(p, ms) {
+        if (p.state !== 'open' || p.ping) return;
+        const k = p.ping = CF.uid();
+        if (!this.ctl(p, { t: 'ping', k })) { p.ping = null; this.lost(p); return; }
+        setTimeout(() => {
+            if (p.ping !== k) return;
+            p.ping = null;
+            if (this.peers.get(p.id) === p && p.state === 'open') this.lost(p);
+        }, ms);
+    }
+
+    /** Verbindung zu einem Gerät kappen und alles beenden, was darüber lief */
+    sever(p) {
         this.closePc(p);
         p.att = (p.att || 0) + 1;
         p.hi = false;
         p.rx = null;
+        p.ping = null;
         p.outQ = [];
         for (const t of this.transfers.values()) {
             if (t.peer !== p.id) continue;
-            if (t.state === 'active' || t.state === 'waiting' || t.state === 'ask' || t.state === 'finishing') this.end(t, 'lost');
+            if (t.state === 'active' || t.state === 'waiting' || t.state === 'queued' || t.state === 'ask' || t.state === 'finishing') this.end(t, 'lost');
         }
+    }
+
+    /** Verbindung weg oder nicht zustande gekommen: laufende Übertragungen beenden, ein paar Mal neu versuchen */
+    lost(p) {
+        const wasOpen = p.state === 'open';
+        if (!wasOpen && p.diag) p.why = { here: [...p.diag.here].sort().join(', '), there: [...p.diag.there].sort().join(', ') };
+        this.sever(p);
         if (this.stopped || this.peers.get(p.id) !== p) return;
-        if (!wasOpen) p.tries++;
+        if (!wasOpen) { p.tries++; p.stun = true; }   // im eigenen Netz hat es nicht geklappt: ab jetzt mit Rückfallnetz
         if (!p.listed) { this.peers.delete(p.id); this.emit('state'); return; }
         if (p.tries > 3) p.state = 'failed';
         else {
@@ -612,6 +665,7 @@ class Engine {
     }
 
     onMsg(p, data) {
+        p.ping = null;   // irgendetwas kam an: der Kanal lebt
         if (typeof data !== 'string') { this.onChunk(p, data); return; }
         let m;
         try { m = JSON.parse(data); } catch (e) { return; }
@@ -628,6 +682,16 @@ class Engine {
         }
         const t = typeof m.id === 'string' ? this.transfers.get(p.id + '|' + m.id) : null;
         switch (m.t) {
+        case 'ping':
+            this.ctl(p, { t: 'pong', k: m.k });
+            break;
+        case 'pong':
+            break;
+        case 'bye':
+            // Die Gegenseite schließt oder lädt neu: gleich beim Server nachsehen, ob sie weg ist oder mit neuem Kennzeichen wiederkommt
+            this.lost(p);
+            this.kick(300);
+            break;
         case 'hi':
             p.hi = true;
             p.name = cleanLabel(m.name);
@@ -878,28 +942,33 @@ function app(root, params) {
         fill(root, msg('danger', T('Dieser Browser kann keine Direktverbindungen aufbauen (WebRTC fehlt oder ist abgeschaltet).')));
         return null;
     }
-    // Name: ein zufälliger für diesen Besuch (Konten gibt es hier nicht). Gemerkt wird er wie die Kennung nur im Tab, bis er geschlossen wird.
-    const ss = {
-        get(k) { try { return JSON.parse(sessionStorage.getItem('sm.drop.' + k)); } catch (e) { return null; } },
-        set(k, v) { try { sessionStorage.setItem('sm.drop.' + k, JSON.stringify(v)); } catch (e) { /* egal */ } },
+    // Token und Name bleiben dauerhaft im Browser (localStorage). Wo der gesperrt ist, wenigstens für diesen Tab oder diesen Besuch.
+    const mem = {};
+    const store = {
+        get(k) {
+            for (const st of ['localStorage', 'sessionStorage']) { try { const v = window[st].getItem('sm.drop.' + k); if (v != null) return JSON.parse(v); } catch (e) { /* weiter */ } }
+            return k in mem ? mem[k] : null;
+        },
+        set(k, v) {
+            mem[k] = v;
+            for (const st of ['localStorage', 'sessionStorage']) { try { window[st].setItem('sm.drop.' + k, JSON.stringify(v)); return; } catch (e) { /* weiter */ } }
+        },
     };
+    // Name: mit Konto der Kontoname (den kann sich niemand ausdenken), sonst ein eigener. Beim ersten Besuch ein zufälliger, er lässt sich ändern.
     const account = CF.boot.user && CF.boot.user.name ? String(CF.boot.user.name) : '';
-    let nick = account || ss.get('nick') || '';
-    if (!nick) { nick = randomNick(); ss.set('nick', nick); }
-    const old = ss.get('peer') || {};
+    let nick = account || cleanLabel(store.get('nick') || '');
+    if (!nick) { nick = randomNick(); store.set('nick', nick); }
+    let tok = store.get('tok');
+    if (!/^[a-f0-9]{32,64}$/.test(tok || '')) { tok = newToken(); store.set('tok', tok); }
     const dev = detectDev();
     const cards = new Map();   // Übertragung → Karte
 
-    const eng = new Engine({ name: nick, dev, id: old.id, key: old.key, room: cleanRoom(params.room), on: (type, data) => {
-        if (type === 'state') { drawMe(); drawRoom(); drawPeers(); }
-        else if (type === 'transfer') drawTransfer(data);
+    const eng = new Engine({ name: nick, dev, tok, on: (type, data) => {
+        if (type === 'state') { drawMe(); drawPeers(); }
+        else if (type === 'transfer') { drawTransfer(data); syncWake(); }
         else if (type === 'text') addText(data);
-        else if (type === 'id') ss.set('peer', data);
-        else if (type === 'roomerr') {
-            CF.toast(data === 'full' ? T('Dieser Raum ist voll.') : T('Ein Raum-Code hat sechs Ziffern.'), 'bad', 3500);
-            setUrl('');
-        }
     } });
+    const running = () => { for (const t of eng.transfers.values()) if (t.state === 'active' || t.state === 'finishing') return true; return false; };
 
     /* --- Gerüst --- */
     const statusLine = el('p', { class: 'drop-status muted small' });
@@ -907,67 +976,40 @@ function app(root, params) {
     const list = el('div', { class: 'drop-list' });
     const listWrap = el('section', { class: 'drop-sec', hidden: true }, el('h2', { text: T('Übertragungen') }), list);
     const meBox = el('div', { class: 'card tight drop-me' });
-    const roomBox = el('div', { class: 'card tight drop-room' });
     const saveBox = el('div', { class: 'card tight drop-save', hidden: true });
     const note = el('p', { class: 'muted small drop-note', text: T('Dateien und Texte gehen verschlüsselt direkt von Gerät zu Gerät. Der Server hilft nur ein paar Sekunden beim Verbinden und speichert nichts davon.') });
+    const tip = CF.touch ? null : el('p', { class: 'muted small drop-note', text: T('Tipp: Dateien einfach auf ein Gerät ziehen. Einfügen (Strg+V) schickt Text oder Bild aus der Zwischenablage.') });
     const picker = el('input', { type: 'file', multiple: true, hidden: true });
     let pickFor = '';
     picker.addEventListener('change', () => { if (picker.files.length && pickFor) send(pickFor, picker.files); picker.value = ''; });
     const wrap = el('div', { class: 'dropapp' },
         el('div', { class: 'drop-main' }, el('section', { class: 'drop-sec' }, el('h2', { text: T('Geräte') }), statusLine, grid), listWrap),
-        el('aside', { class: 'drop-side' }, meBox, roomBox, saveBox, note), picker);
+        el('aside', { class: 'drop-side' }, meBox, saveBox, note, tip), picker);
     fill(root, wrap);
 
     /* --- Dieses Gerät --- */
+    function rename() {
+        const inp = input({ class: 'in', value: nick, maxlength: 40, autocomplete: 'off', 'aria-label': T('Name dieses Geräts'), autofocus: !CF.touch });
+        const save = () => {
+            nick = cleanLabel(inp.value) || randomNick();
+            store.set('nick', nick);
+            eng.setName(nick);
+            drawMe();
+            m.close();
+        };
+        inp.addEventListener('keydown', e => { if (e.key === 'Enter') save(); });
+        const m = CF.modal({ title: T('Name dieses Geräts'), body: el('div', { class: 'stack' }, inp,
+            el('p', { class: 'small muted', text: T('So sehen dich die anderen Geräte. Der Name bleibt in diesem Browser gespeichert.') })), actions: [btn(T('Speichern'), 'btn-primary', save, 'check')] });
+    }
+    let meShown = null;
     function drawMe() {
+        if (account && eng.name) nick = eng.name;
+        if (meShown === nick) return;
+        meShown = nick;
         fill(meBox,
             el('div', { class: 'drop-me__ico', icon: isPhone(dev) || isTablet(dev) ? 'phoneDev' : 'monitor' }),
-            el('div', { class: 'drop-me__txt' }, el('div', { class: 'small muted', text: T('Dieses Gerät') }), el('div', { class: 'drop-me__name', text: nick }), el('div', { class: 'small muted', text: dev })));
-    }
-
-    /* --- Raum: Code, Link, QR --- */
-    const inviteUrl = room => (CF.boot.origin || location.origin + (CF.boot.base || '/')) + '?room=' + room;
-    function setUrl(room) {
-        try {
-            const u = new URL(location.href);
-            if (room) u.searchParams.set('room', room); else u.searchParams.delete('room');
-            history.replaceState(null, '', u);
-        } catch (e) { /* egal */ }
-    }
-    let roomShown = null;
-    function drawRoom() {
-        const room = eng.room, pending = eng.roomWish !== '' && !room;
-        const sig = room + '|' + pending;
-        if (sig === roomShown) return;
-        roomShown = sig;
-        if (room) {
-            setUrl(room);
-            const url = inviteUrl(room);
-            const qr = el('div', { class: 'drop-qr' });
-            try { qr.innerHTML = CF.Render.qr(CF.QR.encode(url, { ecl: 'M', boost: true }), { margin: 4 }).svg; } catch (e) { qr.hidden = true; }
-            fill(roomBox,
-                el('h3', { text: T('Raum für Geräte in anderen Netzen') }),
-                el('div', { class: 'drop-code', text: showRoom(room), title: T('Raum-Code') }),
-                qr,
-                el('p', { class: 'small muted', text: T('QR-Code scannen, Link öffnen oder den Code auf dem anderen Gerät eingeben.') }),
-                el('div', { class: 'row' },
-                    btn(T('Link kopieren'), 'btn-second btn-sm', () => CF.copy(url), 'link'),
-                    navigator.share ? btn(T('Teilen'), 'btn-second btn-sm', () => CF.share({ url }), 'share') : null,
-                    btn(T('Raum verlassen'), 'btn-ghost btn-sm', () => { eng.setRoom(''); setUrl(''); }, 'logout')));
-            return;
-        }
-        const code = input({ class: 'in drop-codein', inputmode: 'numeric', autocomplete: 'off', maxlength: 7, placeholder: '123 456', 'aria-label': T('Raum-Code') });
-        const join = () => {
-            const r = cleanRoom(code.value);
-            if (!r) { CF.toast(T('Ein Raum-Code hat sechs Ziffern.'), 'bad'); return; }
-            eng.setRoom(r);
-        };
-        code.addEventListener('keydown', e => { if (e.key === 'Enter') join(); });
-        fill(roomBox,
-            el('h3', { text: T('Gerät in einem anderen Netz?') }),
-            el('p', { class: 'small muted', text: T('Mit einem Raum finden sich Geräte auch über das Internet, zum Beispiel Handy im Mobilfunk und Rechner zu Hause.') }),
-            btn(pending ? T('Verbinde …') : T('Raum erstellen'), 'btn-primary full', () => eng.setRoom('new'), 'qr', pending ? { disabled: true } : null),
-            el('div', { class: 'drop-join' }, code, btn(T('Beitreten'), 'btn-second', join)));
+            el('div', { class: 'drop-me__txt' }, el('div', { class: 'small muted', text: T('Dieses Gerät') }), el('div', { class: 'drop-me__name', text: nick }), el('div', { class: 'small muted', text: dev })),
+            account ? null : ibtn('edit', T('Name ändern'), rename));
     }
 
     /* --- Geräte --- */
@@ -975,27 +1017,36 @@ function app(root, params) {
         const t = eng.sendFiles(peerId, files);
         if (!t) CF.toast(T('Das Gerät ist nicht mehr verbunden.'), 'bad');
     }
+    function sendText(p, text) {
+        if (!eng.sendText(p.id, text)) { CF.toast(T('Das Gerät ist nicht mehr verbunden.'), 'bad'); return false; }
+        CF.toast(T('Gesendet'));
+        addText({ out: true, name: p.name || p.dev, text, at: Date.now() });
+        return true;
+    }
     function textDialog(p) {
         const ta = el('textarea', { class: 'in drop-ta', rows: 6, maxlength: TEXT_MAX, placeholder: T('Text, Notiz oder Link'), autofocus: !CF.touch });
-        const go = () => {
-            if (ta.value.trim() === '') return;
-            if (eng.sendText(p.id, ta.value)) { CF.toast(T('Gesendet')); m.close(); addText({ out: true, name: p.name || p.dev, text: ta.value, at: Date.now() }); }
-            else CF.toast(T('Das Gerät ist nicht mehr verbunden.'), 'bad');
-        };
+        const go = () => { if (ta.value.trim() !== '' && sendText(p, ta.value)) m.close(); };
         ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) go(); });
         const m = CF.modal({ title: T('Text an %s', p.name || p.dev), body: ta, actions: [
             navigator.clipboard && navigator.clipboard.readText ? btn(T('Einfügen'), 'btn-ghost', async () => { try { ta.value = await navigator.clipboard.readText(); } catch (e) { CF.toast(T('Zwischenablage nicht lesbar'), 'bad'); } }, 'copy') : null,
             btn(T('Senden'), 'btn-primary', go, 'upload')] });
     }
+    /** Etwas ohne Ziel (auf die Seite gezogen, eingefügt): bei genau einem verbundenen Gerät geht es dorthin, sonst fragt ein Dialog */
+    function toPeer(fn) {
+        const open = [...eng.peers.values()].filter(p => p.state === 'open');
+        if (!open.length) { CF.toast(T('Noch kein Gerät verbunden.'), 'warn'); return; }
+        if (open.length === 1) { fn(open[0]); return; }
+        const m = CF.modal({ title: T('An welches Gerät?'), body: el('div', { class: 'stack' }, open.map(p => btn(p.name || p.dev, 'btn-second full', () => { m.close(); fn(p); }, isPhone(p.dev) ? 'phoneDev' : 'monitor'))) });
+    }
     function drawPeers() {
-        const peers = [...eng.peers.values()].sort((a, b) => (a.via === b.via ? 0 : a.via === 'lan' ? -1 : 1) || (a.name || a.dev).localeCompare(b.name || b.dev));
+        const peers = [...eng.peers.values()].sort((a, b) => (a.name || a.dev).localeCompare(b.name || b.dev) || (a.id < b.id ? -1 : 1));
         if (!eng.online && eng.polls === 0 && !eng.lastError) fill(statusLine, T('Verbinde …'));
         else if (!eng.online) fill(statusLine, el('span', { class: 'drop-bad', text: T('Keine Verbindung zum Server, neuer Versuch läuft.') + (eng.lastError ? ' ' + eng.lastError : '') }));
-        else fill(statusLine, eng.room ? T('Sichtbar für Geräte im selben Netzwerk und im Raum %s.', showRoom(eng.room)) : T('Sichtbar für Geräte im selben Netzwerk.'));
+        else fill(statusLine, T('Sichtbar für alle Geräte im selben WLAN.'));
         if (!peers.length) {
             fill(grid, el('div', { class: 'drop-empty' }, el('div', { class: 'drop-pulse', icon: 'wifi' }),
                 el('div', { class: 'drop-empty__t', text: T('Noch kein anderes Gerät da') }),
-                el('div', { class: 'muted small', text: T('Öffne diese Seite auf einem zweiten Gerät im selben WLAN. Geräte in anderen Netzen kommen über einen Raum dazu.') })));
+                el('div', { class: 'muted small', text: T('Öffne diese Seite auf einem zweiten Gerät im selben WLAN. Es taucht hier von selbst auf.') })));
             return;
         }
         fill(grid, peers.map(p => {
@@ -1004,12 +1055,11 @@ function app(root, params) {
                 el('div', { class: 'drop-peer__ico', icon: isPhone(p.dev) || isTablet(p.dev) ? 'phoneDev' : 'monitor' }),
                 el('div', { class: 'drop-peer__name', text: p.name || p.dev || T('Gerät') }),
                 p.name && p.dev ? el('div', { class: 'drop-peer__dev muted small', text: p.dev }) : null,
-                badge(p.via === 'lan' ? T('Im selben WLAN') : T('Über Raum-Code verbunden'), p.via === 'lan' ? 'ok' : 'acc'),
                 open ? el('div', { class: 'drop-peer__act' },
                         btn(T('Dateien'), 'btn-primary', () => { pickFor = p.id; picker.click(); }, 'upload'),
                         btn(T('Text'), 'btn-second', () => textDialog(p), 'text'))
                     : p.state === 'failed' ? el('div', { class: 'drop-peer__fail' },
-                        el('div', { class: 'small drop-bad', text: T('Keine direkte Verbindung möglich. Manche Netze (Mobilfunk, Firma, Gast-WLAN) lassen das nicht zu.') }),
+                        el('div', { class: 'small drop-bad', text: T('Keine direkte Verbindung möglich. Sind beide Geräte im selben WLAN? Gast-WLANs und manche Firmennetze trennen die Geräte voneinander.') }),
                         p.why ? el('div', { class: 'small muted drop-why', text: T('Diagnose: hier %s, dort %s', p.why.here || T('nichts'), p.why.there || T('nichts')) }) : null,
                         btn(T('Noch einmal versuchen'), 'btn-second btn-sm', () => eng.retry(p.id), 'refresh'))
                     : el('div', { class: 'drop-peer__wait muted small' }, el('span', { class: 'spinner' }), ' ' + T('Verbinde …')));
@@ -1028,7 +1078,7 @@ function app(root, params) {
         }));
     }
 
-    /* Dateien irgendwo auf die Seite ziehen: bei genau einem verbundenen Gerät geht es dorthin, sonst fragt ein Dialog */
+    /* Dateien irgendwo auf die Seite ziehen oder aus der Zwischenablage einfügen */
     const hasFiles = e => e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
     const onOver = e => { if (hasFiles(e)) { e.preventDefault(); wrap.classList.add('is-drag'); } };
     const onLeave = e => { if (!e.relatedTarget) wrap.classList.remove('is-drag'); };
@@ -1036,14 +1086,19 @@ function app(root, params) {
         if (!hasFiles(e)) return;
         e.preventDefault();
         wrap.classList.remove('is-drag');
-        const files = e.dataTransfer.files;
-        const open = [...eng.peers.values()].filter(p => p.state === 'open');
-        if (!files.length) return;
-        if (!open.length) { CF.toast(T('Noch kein Gerät verbunden.'), 'warn'); return; }
-        if (open.length === 1) { send(open[0].id, files); return; }
-        const keep = Array.from(files);
-        const m = CF.modal({ title: T('An welches Gerät?'), body: el('div', { class: 'stack' }, open.map(p => btn(p.name || p.dev, 'btn-second full', () => { m.close(); send(p.id, keep); }, isPhone(p.dev) ? 'phoneDev' : 'monitor'))) });
+        const files = Array.from(e.dataTransfer.files);
+        if (files.length) toPeer(p => send(p.id, files));
     };
+    const onPaste = e => {
+        const tg = e.target, cd = e.clipboardData;
+        if (!cd || (tg && tg.closest && tg.closest('input, textarea, [contenteditable]'))) return;   // in einem Eingabefeld bleibt Einfügen, was es ist
+        const files = Array.from(cd.files || []);
+        const text = files.length ? '' : cd.getData('text/plain') || '';
+        if (!files.length && text.trim() === '') return;
+        e.preventDefault();
+        toPeer(p => { if (files.length) send(p.id, files); else sendText(p, text); });
+    };
+    document.addEventListener('paste', onPaste);
     window.addEventListener('dragover', onOver);
     window.addEventListener('dragleave', onLeave);
     window.addEventListener('drop', onDrop);
@@ -1193,31 +1248,78 @@ function app(root, params) {
     }
     const ticker = setInterval(() => { for (const [t, c] of cards) if (t.state === 'active' || t.state === 'finishing') tickOne(t, c); }, 500);
 
+    /* Bildschirm anlassen, solange etwas läuft: Geht das Handy mittendrin in die Sperre, reißt die Verbindung ab */
+    let wake = null, waking = false;
+    async function syncWake() {
+        const want = running() && !document.hidden;
+        if (!want) { if (wake) { const w = wake; wake = null; try { w.release(); } catch (e) { /* egal */ } } return; }
+        if (wake || waking || !navigator.wakeLock) return;
+        waking = true;
+        try {
+            const w = await navigator.wakeLock.request('screen');
+            wake = w;
+            w.addEventListener('release', () => { if (wake === w) wake = null; });
+        } catch (e) { /* nicht erlaubt (Stromsparmodus): dann eben ohne */ }
+        waking = false;
+        if (!running()) syncWake();
+    }
+    document.addEventListener('visibilitychange', syncWake);
+
     /* Seite schließen, während etwas läuft: nachfragen */
-    const onUnload = e => {
-        for (const t of eng.transfers.values()) if (t.state === 'active' || t.state === 'finishing') { e.preventDefault(); e.returnValue = ''; return; }
-    };
+    const onUnload = e => { if (running()) { e.preventDefault(); e.returnValue = ''; } };
     window.addEventListener('beforeunload', onUnload);
     // Kommt die Seite aus dem Zwischenspeicher des Browsers zurück („Zurück“), ist die Engine angehalten: neu laden
     const onShow = e => { if (e.persisted) location.reload(); };
     window.addEventListener('pageshow', onShow);
 
+    /* Ein Browser, ein Gerät: Zwei Tabs hätten dieselbe Kennung und würden sich die Nachrichten wegnehmen. Der zuletzt geöffnete Tab übernimmt,
+       außer im alten läuft gerade eine Übertragung. */
+    let bc = null, passive = false;
+    const claimed = Date.now();
+    function goPassive() {
+        if (passive) return;
+        passive = true;
+        eng.stop(false);   // nicht abmelden: der andere Tab ist dasselbe Gerät
+        fill(root, el('div', { class: 'card drop-other' }, el('div', { class: 'drop-pulse', icon: 'wifi' }),
+            el('div', { class: 'drop-empty__t', text: T('Drop läuft schon in einem anderen Tab') }),
+            el('p', { class: 'muted small', text: T('In einem Browser ist immer nur ein Tab mit den anderen Geräten verbunden.') }),
+            btn(T('Hier weitermachen'), 'btn-primary', () => location.reload(), 'refresh')));
+    }
+    try { bc = new BroadcastChannel('sm-drop:' + (CF.boot.base || '/')); } catch (e) { bc = null; }
+    if (bc) {
+        bc.onmessage = e => {
+            const m = e.data || {};
+            if (passive) return;
+            if (m.t === 'claim') { if (running()) bc.postMessage({ t: 'busy' }); else goPassive(); }
+            else if (m.t === 'busy' && Date.now() - claimed < 5000) goPassive();
+        };
+        bc.postMessage({ t: 'claim' });
+    }
+
     drawMe();
-    drawRoom();
     drawPeers();
     drawSave();
-    eng.start();
+    // Mit anderen Tabs kurz warten, ob einer „besetzt“ meldet: Ein Lebenszeichen von hier würde dessen Übertragung abreißen lassen
+    let starter = null;
+    if (bc) starter = setTimeout(() => { if (!passive) eng.start(); }, 150);
+    else eng.start();
     return () => {
         clearInterval(ticker);
         window.removeEventListener('dragover', onOver);
         window.removeEventListener('dragleave', onLeave);
         window.removeEventListener('drop', onDrop);
+        document.removeEventListener('paste', onPaste);
+        document.removeEventListener('visibilitychange', syncWake);
         window.removeEventListener('beforeunload', onUnload);
+        window.removeEventListener('pageshow', onShow);
+        if (bc) { bc.onmessage = null; try { bc.close(); } catch (e) { /* egal */ } }
+        if (wake) { try { wake.release(); } catch (e) { /* egal */ } }
+        clearTimeout(starter);
         eng.stop(true);
     };
 }
 
-/* ---------- 4. Selbsttest (?selftest=1) ---------- */
+/* ---------- 4. Selbsttest (?selftest=1, in der Suchmaschine ?a=tools&tool=drop&selftest=1) ---------- */
 
 async function sha256(buf) {
     if (!(window.crypto && crypto.subtle)) return '';
@@ -1251,18 +1353,20 @@ function selftest(root) {
     (async () => {
         if (!window.RTCPeerConnection) step('WebRTC', false, T('Dieser Browser kann keine Direktverbindungen aufbauen (WebRTC fehlt oder ist abgeschaltet).'));
         const t0 = performance.now();
-        A = new Engine({ name: 'Selbsttest A', dev: 'Test', room: 'new', filter: p => !!B && p.id === B.id, autoAccept: true, on: (k, d) => { if (k === 'transfer') gotA.transfers.push(d); } });
+        const onA = (k, d) => { if (k === 'transfer') gotA.transfers.push(d); };
+        const onB = (k, d) => { if (k === 'transfer') gotB.transfers.push(d); else if (k === 'text') gotB.texts.push(d); };
+        A = new Engine({ name: 'Selbsttest A', dev: 'Test', filter: p => !!B && p.id === B.id, autoAccept: true, on: onA });
         A.start();
-        await until(() => A.room, 15000, T('Raum anlegen'));
-        step(T('Vermittlung: Gerät A angemeldet, Raum angelegt'), /^\d{6}$/.test(A.room) && /^[a-f0-9]{20}$/.test(A.id), T('Raum %s', showRoom(A.room)));
-        B = new Engine({ name: 'Selbsttest B', dev: 'Test', room: A.room, filter: p => p.id === A.id, autoAccept: true, autoZip: true,
-            on: (k, d) => { if (k === 'transfer') gotB.transfers.push(d); else if (k === 'text') gotB.texts.push(d); } });
+        await until(() => A.id, 15000, T('Gerät anmelden'));
+        step(T('Vermittlung: Gerät A angemeldet'), /^[a-f0-9]{20}$/.test(A.id) && A.id !== A.tok.slice(0, 20), T('Kennung %s…', A.id.slice(0, 8)));
+        B = new Engine({ name: 'Selbsttest B', dev: 'Test', filter: p => p.id === A.id, autoAccept: true, autoZip: true, on: onB });
         B.start();
         await until(() => B.id && A.peers.has(B.id) && B.peers.has(A.id), 20000, T('Geräte sehen sich'));
-        step(T('Vermittlung: beide Geräte sehen sich'), B.room === A.room, T('über %s', A.peers.get(B.id).via === 'lan' ? T('dasselbe Netzwerk') : T('den Raum')));
+        step(T('Vermittlung: beide Geräte sehen sich, ohne Code und ohne Einrichten'), A.id !== B.id && A.peers.get(B.id).ep === B.ep, T('dasselbe Netzwerk'));
         await until(() => A.peers.get(B.id) && A.peers.get(B.id).state === 'open' && B.peers.get(A.id) && B.peers.get(A.id).state === 'open', 40000, T('Direktverbindung'));
         const tConn = performance.now() - t0;
         step(T('Direktverbindung steht (RTCDataChannel offen)'), true, Math.round(tConn) + ' ms, ' + T('%s Aufrufe beim Server', A.polls + B.polls));
+        step(T('Verbunden über das eigene Netz, ohne fremde Server'), !A.peers.get(B.id).viaStun && !B.peers.get(A.id).viaStun);
         await until(() => B.peers.get(A.id).hi && A.peers.get(B.id).hi, 5000, 'hi');
         step(T('Namen ausgetauscht'), B.peers.get(A.id).name === A.name && A.peers.get(B.id).name === B.name, A.name + ', ' + B.name);
 
@@ -1310,6 +1414,20 @@ function selftest(root) {
         A.sendText(B.id, text);
         await until(() => gotB.texts.length, 10000, 'Text');
         step(T('Text kommt unverändert an (auch lang und mit Emojis)'), gotB.texts[0].text === text, T('%s Zeichen', text.length));
+
+        // Display-Sperre: Beim Zurückkommen fragt jedes Gerät nach, ob der Kanal noch lebt
+        A.check();
+        const pinged = !!A.peers.get(B.id).ping;
+        await until(() => !A.peers.get(B.id).ping, PING_TIMEOUT, 'Ping');
+        step(T('Lebenszeichen im Kanal (nach Display-Sperre oder App-Wechsel)'), pinged && A.peers.get(B.id).state === 'open');
+
+        // Neu laden: dasselbe Token, also dieselbe Kennung. A sieht kein zweites Gerät und verbindet sich sofort neu.
+        const oldId = B.id, oldEp = B.ep, tokB = B.tok, peersBefore = A.peers.size, t2 = performance.now();
+        B.stop(false);   // wie ein Neuladen, bei dem die Abmeldung den Server nicht mehr erreicht
+        B = new Engine({ name: 'Selbsttest B', dev: 'Test', tok: tokB, filter: p => p.id === A.id, autoAccept: true, autoZip: true, on: onB });
+        B.start();
+        await until(() => B.id && A.peers.get(B.id) && A.peers.get(B.id).ep === B.ep && A.peers.get(B.id).state === 'open' && B.peers.get(A.id) && B.peers.get(A.id).state === 'open', 40000, T('Neu verbinden'));
+        step(T('Neu laden: gleiche Kennung, kein Doppelgänger, sofort wieder verbunden'), B.id === oldId && B.ep !== oldEp && A.peers.size === peersBefore, Math.round(performance.now() - t2) + ' ms');
         await until(() => !A.outbox.length && !B.outbox.length && !A.busy && !B.busy, 5000, 'Ruhe');
         step(T('Vermittlung ruht, sobald die Verbindung steht'), A.delay() >= POLL_IDLE && B.delay() >= POLL_IDLE, T('Lebenszeichen nur noch alle %s Sekunden', A.delay() / 1000));
         res.ok = true;
