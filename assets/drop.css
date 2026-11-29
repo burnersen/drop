@@ -86,9 +86,13 @@
 .cf .drop-bar__in { height: 100%; width: 0; border-radius: 999px; background: linear-gradient(90deg, var(--acc), var(--acc2)); transition: width .4s linear; }
 .cf .drop-info { font-variant-numeric: tabular-nums; min-width: 0; }
 .cf .drop-text { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 11rem; overflow: auto; padding: .6rem .75rem; border-radius: .7rem; background: var(--card2); border: 1px solid var(--line); font-size: .95rem; }
-.cf .drop-files { display: flex; flex-direction: column; gap: .4rem; }
-.cf .drop-file { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
-.cf .drop-file__n { flex: 1 1 8rem; min-width: 0; overflow-wrap: anywhere; }
+.cf .drop-ok { color: var(--ok); overflow-wrap: anywhere; }
+.cf .drop-why { overflow-wrap: anywhere; }
+
+/* Speicherort */
+.cf .card.drop-save { display: flex; flex-direction: column; align-items: flex-start; text-align: left; gap: .55rem; }
+.cf .drop-save h3, .cf .drop-save p { margin: 0; }
+.cf .drop-save p { overflow-wrap: anywhere; }
 
 /* Selbsttest */
 .cf .drop-test { margin: 0; padding-left: 1.4rem; display: flex; flex-direction: column; gap: .35rem; }

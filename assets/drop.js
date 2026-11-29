@@ -28,13 +28,13 @@ const ACK_EVERY = 256 * 1024;
 const CTL_MAX = 4000;             // Zeichen pro Steuernachricht, längere werden gestückelt (4000 Zeichen sind höchstens 12 KB)
 const TEXT_MAX = 200000;
 const FILES_MAX = 500;
-const BIG = 150 * 1024 * 1024;    // ab hier lieber direkt auf die Festplatte schreiben, wenn der Browser das kann
 const ICE = [{ urls: 'stun:stun.l.google.com:19302' }, { urls: 'stun:stun.cloudflare.com:3478' }];
 const POLL_FAST = 1500, POLL_IDLE = 5000, POLL_HIDDEN = 15000;
 const CONNECT_TIMEOUT = 40000;      // ein Gerät im Hintergrund meldet sich nur alle 15 Sekunden
 const FAST_FOR = 8000;              // so lange nach dem letzten Zeichen der Gegenseite wird schnell nachgefragt
 
-const canDisk = () => typeof window.showSaveFilePicker === 'function' && typeof window.showDirectoryPicker === 'function';
+/** Kann der Browser direkt in einen Ordner schreiben? (Chrome und Edge, nicht Safari und Firefox) */
+const canDisk = () => typeof window.showDirectoryPicker === 'function';
 
 function fmtSize(n) {
     const u = ['B', 'KB', 'MB', 'GB', 'TB'];
@@ -154,6 +154,123 @@ async function freeHandle(dir, name) {
         }
     }
     throw new Error('name');
+}
+
+/* ---------- Mehrere Dateien als ein ZIP (für Browser, die nicht in einen Ordner schreiben können) ---------- */
+
+const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1;
+        t[n] = c >>> 0;
+    }
+    return t;
+})();
+/** Prüfsumme CRC-32 fortschreiben. Anfang: 0xFFFFFFFF, am Ende (c ^ 0xFFFFFFFF) >>> 0. */
+function crcUpdate(c, u8) {
+    for (let i = 0; i < u8.length; i++) c = CRC_TABLE[(c ^ u8[i]) & 255] ^ (c >>> 8);
+    return c;
+}
+const ZIP_MAX = 0xFFFFFFFF;   // darüber bräuchte es ZIP64, so große Mengen passen ohnehin nicht in den Arbeitsspeicher
+
+/**
+ * ZIP ohne Kompression aus fertigen Stücken: entries = [{ name, blob, size, crc }]. Die Inhalte werden nicht kopiert,
+ * das Archiv verweist nur auf die vorhandenen Stücke. Doppelte Namen bekommen eine Nummer.
+ */
+function makeZip(entries, when) {
+    const enc = new TextEncoder();
+    const d = when || new Date();
+    const time = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
+    const date = (Math.max(0, d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
+    const parts = [], central = [], used = new Set();
+    let off = 0;
+    for (const e of entries) {
+        let name = e.name;
+        const dot = name.lastIndexOf('.');
+        for (let i = 1; used.has(name.toLowerCase()); i++) name = dot > 0 ? e.name.slice(0, dot) + ' (' + i + ')' + e.name.slice(dot) : e.name + ' (' + i + ')';
+        used.add(name.toLowerCase());
+        const nb = enc.encode(name);
+        const lh = new DataView(new ArrayBuffer(30));
+        lh.setUint32(0, 0x04034b50, true);
+        lh.setUint16(4, 20, true);
+        lh.setUint16(6, 0x0800, true);   // Namen in UTF-8
+        lh.setUint16(8, 0, true);        // gespeichert, nicht komprimiert
+        lh.setUint16(10, time, true);
+        lh.setUint16(12, date, true);
+        lh.setUint32(14, e.crc, true);
+        lh.setUint32(18, e.size, true);
+        lh.setUint32(22, e.size, true);
+        lh.setUint16(26, nb.length, true);
+        parts.push(lh.buffer, nb, e.blob);
+        const ch = new DataView(new ArrayBuffer(46));
+        ch.setUint32(0, 0x02014b50, true);
+        ch.setUint16(4, 20, true);
+        ch.setUint16(6, 20, true);
+        ch.setUint16(8, 0x0800, true);
+        ch.setUint16(10, 0, true);
+        ch.setUint16(12, time, true);
+        ch.setUint16(14, date, true);
+        ch.setUint32(16, e.crc, true);
+        ch.setUint32(20, e.size, true);
+        ch.setUint32(24, e.size, true);
+        ch.setUint16(28, nb.length, true);
+        ch.setUint32(42, off, true);
+        central.push(ch.buffer, nb);
+        off += 30 + nb.length + e.size;
+    }
+    const cdSize = central.reduce((a, x) => a + x.byteLength, 0);
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, entries.length, true);
+    end.setUint16(10, entries.length, true);
+    end.setUint32(12, cdSize, true);
+    end.setUint32(16, off, true);
+    return new Blob([...parts, ...central, end.buffer], { type: 'application/zip' });
+}
+/** Passt die Übertragung in ein einfaches ZIP? */
+function zipFits(files) {
+    const total = files.reduce((a, f) => a + f.size + 76 + 2 * 3 * f.name.length, 22);
+    return files.length < 65535 && total < ZIP_MAX;
+}
+function zipName(d) {
+    const z = n => String(n).padStart(2, '0');
+    return 'Drop-' + d.getFullYear() + '-' + z(d.getMonth() + 1) + '-' + z(d.getDate()) + '-' + z(d.getHours()) + z(d.getMinutes()) + z(d.getSeconds()) + '.zip';
+}
+
+/* ---------- Gemerkter Ordner zum Speichern (Chrome und Edge). Liegt nur im Browser, in IndexedDB. ---------- */
+
+function idb(mode, fn) {
+    return new Promise((res, rej) => {
+        let rq;
+        try { rq = indexedDB.open('sm-drop', 1); } catch (e) { rej(e); return; }
+        rq.onupgradeneeded = () => rq.result.createObjectStore('kv');
+        rq.onerror = () => rej(rq.error);
+        rq.onsuccess = () => {
+            const db = rq.result;
+            const tx = db.transaction('kv', mode);
+            const r = fn(tx.objectStore('kv'));
+            tx.oncomplete = () => { db.close(); res(r && r.result); };
+            tx.onerror = tx.onabort = () => { db.close(); rej(tx.error); };
+        };
+    });
+}
+const dirStore = {
+    get: () => idb('readonly', s => s.get('dir')).catch(() => null),
+    set: h => idb('readwrite', s => s.put(h, 'dir')).catch(() => null),
+    clear: () => idb('readwrite', s => s.delete('dir')).catch(() => null),
+};
+/** Darf in den gemerkten Ordner geschrieben werden? Fragt wenn nötig nach (geht nur direkt nach einem Klick). */
+async function dirAllowed(h, ask) {
+    if (!h) return false;
+    if (!h.queryPermission) return true;
+    try {
+        if ((await h.queryPermission({ mode: 'readwrite' })) === 'granted') return true;
+        return !!ask && (await h.requestPermission({ mode: 'readwrite' })) === 'granted';
+    } catch (e) { return false; }
+}
+function pickDir() {
+    return window.showDirectoryPicker({ id: 'drop', mode: 'readwrite', startIn: 'downloads' });
 }
 
 /* ---------- 2. Engine ---------- */
@@ -344,9 +461,22 @@ class Engine {
         p.state = 'connecting';
         p.fast = Date.now();
         this.watch(p);
-        pc.onicecandidate = e => { if (e.candidate && p.pc === pc) this.signal(p.id, { t: 'ice', s, c: e.candidate.toJSON() }); };
+        p.diag = { here: new Set(), there: new Set() };   // welche Arten von Adressen beide Seiten gefunden haben, für die Fehlersuche
+        pc.onicecandidate = e => {
+            if (!e.candidate || p.pc !== pc) return;
+            this.note(p.diag.here, e.candidate.candidate);
+            this.signal(p.id, { t: 'ice', s, c: e.candidate.toJSON() });
+        };
         pc.onconnectionstatechange = () => { if (p.pc === pc && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) this.lost(p); };
         return pc;
+    }
+
+    /** Art einer Adresse aus einem ICE-Kandidaten merken: host (im eigenen Netz), srflx (öffentlich, über STUN), relay, dazu IPv6 */
+    note(set, cand) {
+        const m = / typ (\w+)/.exec(String(cand || ''));
+        if (!m) return;
+        const addr = String(cand).split(' ')[4] || '';
+        set.add(m[1] + (addr.includes(':') ? '6' : ''));
     }
 
     closePc(p) {
@@ -400,6 +530,7 @@ class Engine {
                 for (const c of p.ice.splice(0)) await pc.addIceCandidate(c).catch(() => { /* egal */ });
             }).catch(() => { if (p.pc === pc) this.lost(p); });
         } else if (m.t === 'ice' && m.c && p.pc && m.s === p.s) {
+            if (p.diag) this.note(p.diag.there, m.c.candidate);
             if (p.remote) p.pc.addIceCandidate(m.c).catch(() => { /* egal */ });
             else if (p.ice.length < 60) p.ice.push(m.c);
         }
@@ -427,6 +558,7 @@ class Engine {
     /** Verbindung weg oder nicht zustande gekommen: laufende Übertragungen beenden, ein paar Mal neu versuchen */
     lost(p) {
         const wasOpen = p.state === 'open';
+        if (!wasOpen && p.diag) p.why = { here: [...p.diag.here].sort().join(', '), there: [...p.diag.there].sort().join(', ') };
         this.closePc(p);
         p.att = (p.att || 0) + 1;
         p.hi = false;
@@ -516,7 +648,7 @@ class Engine {
                          bytes: 0, written: 0, lastAck: 0, state: 'ask', results: [], idx: -1, chain: Promise.resolve(), at: Date.now() };
             this.transfers.set(nt.key, nt);
             this.emit('transfer', nt);
-            if (this.o.autoAccept) this.accept(nt);
+            if (this.o.autoAccept) this.accept(nt, this.o.autoZip ? { zip: true } : null);
             break;
         }
         case 'accept':
@@ -538,6 +670,7 @@ class Engine {
             if (t && t.dir === 'in' && t.state === 'active' && Number.isInteger(m.i) && m.i === t.idx + 1 && m.i < t.files.length) {
                 t.idx = m.i;
                 t.fileGot = 0;
+                t.crc = 0xFFFFFFFF;
                 t.sink = this.makeSink(t, m.i);
                 p.rx = t;
             }
@@ -545,11 +678,11 @@ class Engine {
         case 'eof':
             if (t && t.dir === 'in' && t.state === 'active' && p.rx === t && m.i === t.idx) {
                 p.rx = null;
-                const f = t.files[t.idx], sink = t.sink, i = t.idx;
+                const f = t.files[t.idx], sink = t.sink, i = t.idx, crc = (t.crc ^ 0xFFFFFFFF) >>> 0;
                 t.sink = null;
                 if (t.fileGot !== f.size) { sink.abort(); this.cancel(t, 'error'); return; }
                 t.chain = t.chain.then(() => sink.close()).then(r => {
-                    t.results[i] = Object.assign({ name: f.name, size: f.size }, r);
+                    t.results[i] = Object.assign({ name: f.name, size: f.size, crc }, r);
                     this.emit('transfer', t);
                 }).catch(() => this.cancel(t, 'error'));
             }
@@ -559,6 +692,10 @@ class Engine {
                 t.state = 'finishing';
                 t.chain = t.chain.then(() => {
                     if (t.over) return;
+                    // Im Arbeitsspeicher gesammelt: eine Übertragung wird als Ganzes gespeichert, mehrere Dateien als ein ZIP
+                    const got = t.results.filter(r => r && r.blob);
+                    if (t.zip && got.length > 1) t.bundle = { name: zipName(new Date()), blob: makeZip(got), zip: true };
+                    else if (got.length === 1) t.bundle = { name: got[0].name, blob: got[0].blob };
                     this.ctl(p, { t: 'fin', id: t.id });
                     this.end(t, 'done');
                 });
@@ -573,7 +710,6 @@ class Engine {
     makeSink(t, i) {
         const f = t.files[i];
         if (t.dirHandle) return diskSink(() => freeHandle(t.dirHandle, f.name));
-        if (t.fileHandle && i === 0) return diskSink(() => t.fileHandle);
         return memorySink(f.type);
     }
 
@@ -585,6 +721,7 @@ class Engine {
         if (len > this.stats.maxChunk) this.stats.maxChunk = len;
         t.fileGot += len;
         t.bytes += len;
+        if (t.zip) t.crc = crcUpdate(t.crc, new Uint8Array(data));
         if (t.fileGot > t.files[t.idx].size) { this.cancel(t, 'error'); return; }
         const done = () => {
             t.written += len;
@@ -595,12 +732,13 @@ class Engine {
         else done();
     }
 
-    /** Anfrage annehmen. where: { dirHandle } oder { fileHandle } = direkt auf die Festplatte, sonst in den Arbeitsspeicher. */
+    /** Anfrage annehmen. where: { dirHandle } = direkt in diesen Ordner, sonst in den Arbeitsspeicher ({ zip: true } = mehrere Dateien als ein ZIP). */
     accept(t, where) {
         const p = this.peers.get(t.peer);
         if (!p || t.state !== 'ask') return;
         Object.assign(t, where || {});
-        t.disk = !!(t.dirHandle || t.fileHandle);
+        t.disk = !!t.dirHandle;
+        if (t.disk || t.files.length < 2 || !zipFits(t.files)) t.zip = false;
         t.state = 'active';
         t.started = Date.now();
         if (!this.ctl(p, { t: 'accept', id: t.id })) { this.end(t, 'lost'); return; }
@@ -770,13 +908,14 @@ function app(root, params) {
     const listWrap = el('section', { class: 'drop-sec', hidden: true }, el('h2', { text: T('Übertragungen') }), list);
     const meBox = el('div', { class: 'card tight drop-me' });
     const roomBox = el('div', { class: 'card tight drop-room' });
+    const saveBox = el('div', { class: 'card tight drop-save', hidden: true });
     const note = el('p', { class: 'muted small drop-note', text: T('Dateien und Texte gehen verschlüsselt direkt von Gerät zu Gerät. Der Server hilft nur ein paar Sekunden beim Verbinden und speichert nichts davon.') });
     const picker = el('input', { type: 'file', multiple: true, hidden: true });
     let pickFor = '';
     picker.addEventListener('change', () => { if (picker.files.length && pickFor) send(pickFor, picker.files); picker.value = ''; });
     const wrap = el('div', { class: 'dropapp' },
         el('div', { class: 'drop-main' }, el('section', { class: 'drop-sec' }, el('h2', { text: T('Geräte') }), statusLine, grid), listWrap),
-        el('aside', { class: 'drop-side' }, meBox, roomBox, note), picker);
+        el('aside', { class: 'drop-side' }, meBox, roomBox, saveBox, note), picker);
     fill(root, wrap);
 
     /* --- Dieses Gerät --- */
@@ -871,6 +1010,7 @@ function app(root, params) {
                         btn(T('Text'), 'btn-second', () => textDialog(p), 'text'))
                     : p.state === 'failed' ? el('div', { class: 'drop-peer__fail' },
                         el('div', { class: 'small drop-bad', text: T('Keine direkte Verbindung möglich. Manche Netze (Mobilfunk, Firma, Gast-WLAN) lassen das nicht zu.') }),
+                        p.why ? el('div', { class: 'small muted drop-why', text: T('Diagnose: hier %s, dort %s', p.why.here || T('nichts'), p.why.there || T('nichts')) }) : null,
                         btn(T('Noch einmal versuchen'), 'btn-second btn-sm', () => eng.retry(p.id), 'refresh'))
                     : el('div', { class: 'drop-peer__wait muted small' }, el('span', { class: 'spinner' }), ' ' + T('Verbinde …')));
             if (open) {
@@ -931,29 +1071,47 @@ function app(root, params) {
         if (!x.out) CF.feedback && CF.feedback();
     }
 
-    /** Annehmen: große Dateien schreibt Chrome/Edge direkt in einen Ordner oder eine Datei, sonst sammelt der Browser im Speicher */
+    /* Speicherort (Chrome und Edge): einmal wählen, danach landet jede Übertragung ohne Nachfrage dort */
+    let saveDir = null;
+    function drawSave() {
+        saveBox.hidden = !canDisk();
+        if (!canDisk()) return;
+        const choose = async () => {
+            try { saveDir = await pickDir(); } catch (e) { return; }
+            await dirStore.set(saveDir);
+            drawSave();
+        };
+        fill(saveBox, el('h3', { text: T('Speicherort') }),
+            saveDir ? el('p', { class: 'small', text: T('Empfangene Dateien landen im Ordner „%s“.', saveDir.name) })
+                : el('p', { class: 'small muted', text: T('Beim ersten Empfang fragt der Browser einmal nach einem Ordner. Den Ordner „Downloads“ selbst gibt der Browser nicht frei, ein Unterordner darin geht.') }),
+            btn(saveDir ? T('Ordner ändern') : T('Ordner wählen'), 'btn-second btn-sm', choose, 'download'));
+    }
+    if (canDisk()) dirStore.get().then(h => { if (h && h.kind === 'directory') { saveDir = h; drawSave(); } });
+
+    /**
+     * Annehmen: Eine Übertragung wird immer als Ganzes gespeichert.
+     * Chrome und Edge schreiben jede Datei direkt in den gemerkten Ordner (beim ersten Mal fragt der Browser danach).
+     * Andere Browser sammeln im Speicher und laden am Ende einmal herunter: eine Datei direkt, mehrere als ein ZIP.
+     */
     async function acceptUi(t) {
-        let where = null;
-        if (canDisk() && (t.total >= BIG)) {
+        let where = { zip: true };
+        if (canDisk()) {
             try {
-                where = t.files.length === 1 ? { fileHandle: await window.showSaveFilePicker({ suggestedName: t.files[0].name }) }
-                    : { dirHandle: await window.showDirectoryPicker({ mode: 'readwrite' }) };
+                if (!(await dirAllowed(saveDir, true))) {
+                    saveDir = await pickDir();
+                    await dirStore.set(saveDir);
+                    drawSave();
+                }
+                where = { dirHandle: saveDir, dirName: saveDir.name };
             } catch (e) {
                 if (e && e.name === 'AbortError') return;   // Auswahl abgebrochen: die Anfrage bleibt stehen
-                where = null;
+                where = { zip: true };                      // Ordner geht hier nicht (z. B. gesperrt): dann wie die anderen Browser
             }
         }
-        eng.accept(t, where);
+        if (t.state === 'ask') eng.accept(t, where);
     }
-    function saveRow(r) {
-        if (r.saved) return el('div', { class: 'drop-file' }, el('span', { class: 'drop-file__n', text: r.name }), el('span', { class: 'small muted', text: T('gespeichert') }));
-        const file = () => new File([r.blob], r.name, { type: r.blob.type });
-        let canShare = false;
-        try { canShare = CF.touch && !!navigator.canShare && navigator.canShare({ files: [file()] }); } catch (e) { canShare = false; }
-        return el('div', { class: 'drop-file' }, el('span', { class: 'drop-file__n', text: r.name }), el('span', { class: 'small muted', text: fmtSize(r.size) }),
-            canShare ? btn(T('Teilen'), 'btn-second btn-sm', () => CF.share({ files: [file()] }), 'share') : null,
-            btn(T('Speichern'), 'btn-primary btn-sm', () => CF.download(r.name, r.blob), 'download'));
-    }
+    /** Fertige Übertragung aus dem Speicher herunterladen (eine Datei oder das ZIP) */
+    const saveBundle = t => { if (t.bundle) CF.download(t.bundle.name, t.bundle.blob); };
     function drawTransfer(t) {
         let c = cards.get(t);
         if (!c) {
@@ -973,7 +1131,9 @@ function app(root, params) {
             const limit = CF.touch ? 200 : 500;
             const warn = !canDisk() && t.total > limit * 1024 * 1024
                 ? el('div', { class: 'small drop-warn', text: T('Dieser Browser sammelt die Datei im Arbeitsspeicher. Bei dieser Größe kann das scheitern. Sicher geht es mit Chrome oder Edge am Computer.') }) : null;
-            fill(c.node, head(T('%s möchte %s senden', who, describe(t))), names, warn,
+            const hint = canDisk() ? (saveDir ? T('Wird im Ordner „%s“ gespeichert.', saveDir.name) : T('Der Browser fragt gleich einmal, in welchen Ordner gespeichert wird.'))
+                : t.files.length > 1 && zipFits(t.files) ? T('Wird als ein ZIP in den Downloads gespeichert.') : T('Wird in den Downloads gespeichert.');
+            fill(c.node, head(T('%s möchte %s senden', who, describe(t))), names, warn, el('div', { class: 'small muted', text: hint }),
                 el('div', { class: 'row drop-ask' }, btn(T('Annehmen'), 'btn-primary btn-lg', () => acceptUi(t), 'check'), btn(T('Ablehnen'), 'btn-second btn-lg', () => eng.decline(t), 'x')));
         } else if (t.state === 'waiting' || t.state === 'queued') {
             fill(c.node, head(T('%s an %s', describe(t), who)), names,
@@ -990,10 +1150,26 @@ function app(root, params) {
             const secs = Math.max(0.2, ((t.ended || Date.now()) - (t.started || t.at)) / 1000);
             const sum = el('div', { class: 'small muted', text: T('%s in %s, im Schnitt %s/s', fmtSize(t.total), fmtLeft(secs), fmtSize(t.total / secs)) });
             if (inn) {
-                const rows = t.results.filter(Boolean);
-                fill(c.node, head(T('Empfangen von %s', who), remove), el('div', { class: 'drop-files' }, rows.map(saveRow)), sum);
-                // Am Computer gleich speichern, am Handy lieber auf Knopfdruck (dort fragt sonst jeder Download einzeln nach)
-                if (!c.auto && !CF.touch) { c.auto = true; rows.filter(r => r.blob).slice(0, 10).forEach((r, i) => setTimeout(() => CF.download(r.name, r.blob), 300 * i)); }
+                // Gespeichert wird die Übertragung als Ganzes: im Ordner liegt schon alles, sonst startet jetzt der eine Download
+                let where, again = null;
+                if (t.disk) where = T('Gespeichert im Ordner „%s“.', t.dirName || '');
+                else if (t.bundle) {
+                    where = t.bundle.zip ? T('Download gestartet: %s (alle %s Dateien)', t.bundle.name, t.files.length) : T('Download gestartet: %s', t.bundle.name);
+                    let canShare = false;
+                    const file = () => new File([t.bundle.blob], t.bundle.name, { type: t.bundle.blob.type });
+                    try { canShare = CF.touch && !t.bundle.zip && !!navigator.canShare && navigator.canShare({ files: [file()] }); } catch (e) { canShare = false; }
+                    again = el('div', { class: 'row' }, btn(T('Noch einmal speichern'), 'btn-second btn-sm', () => saveBundle(t), 'download'),
+                        canShare ? btn(T('Teilen'), 'btn-second btn-sm', () => CF.share({ files: [file()] }), 'share') : null);
+                    if (!c.auto) { c.auto = true; saveBundle(t); }
+                } else {
+                    // Zu groß für ein ZIP: dann doch einzeln, der Browser fragt dabei einmal nach
+                    const rows = t.results.filter(r => r && r.blob);
+                    where = T('Download gestartet: %s Dateien', rows.length);
+                    const all = () => rows.forEach((r, i) => setTimeout(() => CF.download(r.name, r.blob), 400 * i));
+                    again = el('div', { class: 'row' }, btn(T('Noch einmal speichern'), 'btn-second btn-sm', all, 'download'));
+                    if (!c.auto) { c.auto = true; all(); }
+                }
+                fill(c.node, head(T('%s von %s empfangen', describe(t), who), remove), names, el('div', { class: 'small drop-ok', text: where }), again, sum);
             } else fill(c.node, head(T('%s an %s gesendet', describe(t), who), remove), sum);
         } else {
             const why = t.state === 'declined' ? (inn ? T('Abgelehnt') : T('%s hat abgelehnt', who))
@@ -1029,6 +1205,7 @@ function app(root, params) {
     drawMe();
     drawRoom();
     drawPeers();
+    drawSave();
     eng.start();
     return () => {
         clearInterval(ticker);
@@ -1078,7 +1255,7 @@ function selftest(root) {
         A.start();
         await until(() => A.room, 15000, T('Raum anlegen'));
         step(T('Vermittlung: Gerät A angemeldet, Raum angelegt'), /^\d{6}$/.test(A.room) && /^[a-f0-9]{20}$/.test(A.id), T('Raum %s', showRoom(A.room)));
-        B = new Engine({ name: 'Selbsttest B', dev: 'Test', room: A.room, filter: p => p.id === A.id, autoAccept: true,
+        B = new Engine({ name: 'Selbsttest B', dev: 'Test', room: A.room, filter: p => p.id === A.id, autoAccept: true, autoZip: true,
             on: (k, d) => { if (k === 'transfer') gotB.transfers.push(d); else if (k === 'text') gotB.texts.push(d); } });
         B.start();
         await until(() => B.id && A.peers.has(B.id) && B.peers.has(A.id), 20000, T('Geräte sehen sich'));
@@ -1116,6 +1293,19 @@ function selftest(root) {
         const ra = gotA.transfers.find(x => x.dir === 'in' && x.over);
         const gotBack = ra.state === 'done' ? new Uint8Array(await ra.results[0].blob.arrayBuffer()) : new Uint8Array(0);
         step(T('Rückweg: Datei von B nach A'), back.state === 'done' && gotBack.length === small.length && gotBack.every((v, i) => v === small[i]), ra.files[0].name);
+        // Mehrere Dateien: im Speicher gesammelt kommen sie als ein ZIP an (so speichern Safari und Firefox eine Übertragung als Ganzes)
+        const before = gotB.transfers.length;
+        const m1 = new Uint8Array(70000), m2 = new Uint8Array(0), m3 = new TextEncoder().encode('Grüße aus dem Selbsttest');
+        crypto.getRandomValues(m1.subarray(0, 65536));
+        const multi = A.sendFiles(B.id, [new File([m1], 'eins.bin'), new File([m2], 'leer.bin'), new File([m3], 'drei äöü.txt'), new File([m3], 'drei äöü.txt')]);
+        await until(() => multi.over && gotB.transfers.slice(before).some(x => x.dir === 'in' && x.over), 30000, T('mehrere Dateien'));
+        const rm = gotB.transfers.slice(before).find(x => x.dir === 'in' && x.over);
+        const zb = rm.bundle && rm.bundle.zip ? new Uint8Array(await rm.bundle.blob.arrayBuffer()) : new Uint8Array(0);
+        const zv = new DataView(zb.buffer);
+        const zipOk = zb.length > 22 && zv.getUint32(0, true) === 0x04034b50 && zv.getUint32(zb.length - 22, true) === 0x06054b50 && zv.getUint16(zb.length - 12, true) === 4
+            && zv.getUint32(14, true) === ((crcUpdate(0xFFFFFFFF, m1) ^ 0xFFFFFFFF) >>> 0);
+        step(T('Mehrere Dateien kommen als ein ZIP an'), multi.state === 'done' && rm.state === 'done' && rm.results.length === 4 && zipOk, rm.bundle ? rm.bundle.name + ', ' + fmtSize(zb.length) : '');
+
         const text = 'Grüße 👋 https://example.org/?q=ä ' + '😀x'.repeat(6000);
         A.sendText(B.id, text);
         await until(() => gotB.texts.length, 10000, 'Text');
@@ -1148,5 +1338,5 @@ CF.views.drop = {
         return params.selftest ? selftest(root) : app(root, params);
     },
 };
-CF.Drop = { Engine, detectDev, fmtSize, CHUNK };
+CF.Drop = { Engine, detectDev, fmtSize, makeZip, crcUpdate, CHUNK };
 })();

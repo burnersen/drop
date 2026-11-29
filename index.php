@@ -8,7 +8,7 @@
  * Lizenz: GNU Affero General Public License v3.0, siehe Datei LICENSE.
  */
 
-define('DROP_VERSION', '1.0.0');
+define('DROP_VERSION', '1.1.0');
 define('DROP_ROOT', __DIR__);
 defined('DROP_DATA') || define('DROP_DATA', __DIR__ . '/data');   // die Tests nehmen einen eigenen Ordner
 

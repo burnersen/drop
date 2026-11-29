@@ -20,6 +20,37 @@ const URL_TOOL = B;
 let bad = 0;
 const check = (name, ok, detail) => { if (!ok) bad++; console.log((ok ? '  ok   ' : '  FAIL ') + name + (detail ? '  (' + detail + ')' : '')); };
 
+/** ZIP ohne Kompression auspacken: Name → Inhalt. Liest das Verzeichnis am Ende, wie es jedes ZIP-Programm tut. */
+function unzipStored(buf) {
+  const out = {};
+  const end = buf.length - 22;
+  if (end < 0 || buf.readUInt32LE(end) !== 0x06054b50) return out;
+  const n = buf.readUInt16LE(end + 10);
+  let p = buf.readUInt32LE(end + 16);
+  for (let i = 0; i < n; i++) {
+    if (buf.readUInt32LE(p) !== 0x02014b50 || buf.readUInt16LE(p + 10) !== 0) return {};
+    const size = buf.readUInt32LE(p + 24), nl = buf.readUInt16LE(p + 28), off = buf.readUInt32LE(p + 42);
+    const name = buf.slice(p + 46, p + 46 + nl).toString('utf8');
+    const dataAt = off + 30 + buf.readUInt16LE(off + 26) + buf.readUInt16LE(off + 28);
+    const data = buf.slice(dataAt, dataAt + size);
+    if (require('zlib').crc32 && require('zlib').crc32(data) !== buf.readUInt32LE(p + 16)) return {};
+    out[name] = data;
+    p += 46 + nl + buf.readUInt16LE(p + 30) + buf.readUInt16LE(p + 32);
+  }
+  return out;
+}
+
+/** Läuft im Browser: Dateien im Test-Ordner mit SHA-256 */
+async function readDir() {
+  const dir = await (await navigator.storage.getDirectory()).getDirectoryHandle('Drop-Test', { create: true });
+  const out = {};
+  for await (const [name, h] of dir.entries()) {
+    const sum = await crypto.subtle.digest('SHA-256', await (await h.getFile()).arrayBuffer());
+    out[name] = Array.from(new Uint8Array(sum)).map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  return out;
+}
+
 async function layout(pg, name) {
   const r = await pg.evaluate(() => {
     const W = innerWidth, out = { wide: [], small: [] };
@@ -66,6 +97,13 @@ async function layout(pg, name) {
     userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1' });
   const desk = await br.newContext({ viewport: { width: 1920, height: 1080 }, acceptDownloads: true });
   await desk.grantPermissions(['clipboard-read', 'clipboard-write']);
+  // Das Handy steht für Browser ohne Ordnerzugriff (Safari, Firefox). Am Rechner ersetzt ein Ordner im privaten Speicher des Browsers
+  // die Ordnerwahl, die sich im Test nicht bedienen lässt. Es sind echte Ordner-Handles, nur ohne Dialog.
+  await phone.addInitScript(() => { delete window.showDirectoryPicker; });
+  await desk.addInitScript(() => {
+    window.__picks = 0;
+    window.showDirectoryPicker = async () => { window.__picks++; return (await navigator.storage.getDirectory()).getDirectoryHandle('Drop-Test', { create: true }); };
+  });
   const P = await phone.newPage(), D = await desk.newPage();
   const errs = [];
   watch(P, errs);
@@ -104,16 +142,15 @@ async function layout(pg, name) {
   const ask = await P.textContent('.drop-item.is-ask');
   check('Handy: Anfrage mit Name und Größe, nichts wird ungefragt geladen', /möchte video\.mp4 \(5 MB\) senden/.test(ask) && /Annehmen/.test(ask) && /Ablehnen/.test(ask), ask.slice(0, 70));
   check('Rechner: wartet auf Bestätigung', /Wartet auf Bestätigung/.test(await D.textContent('.drop-item')));
+  check('Handy: Anfrage sagt, wohin gespeichert wird', /Wird in den Downloads gespeichert/.test(ask));
   await layout(P, 'handy-anfrage');
+  const dl1 = P.waitForEvent('download');
   await P.click('.drop-ask .btn-primary');
   await P.waitForSelector('.drop-item.is-done', { timeout: 60000 });
   await D.waitForSelector('.drop-item.is-done', { timeout: 60000 });
-  const got = await P.evaluate(async () => {
-    const [t] = [...document.querySelectorAll('.drop-item.is-done')];
-    return t.textContent;
-  });
-  check('Handy: Datei empfangen, Knopf „Speichern“', /video\.mp4/.test(got) && /Speichern/.test(got), got.slice(0, 80));
-  const [dl] = await Promise.all([P.waitForEvent('download'), P.click('.drop-file .btn-primary')]);
+  const dl = await dl1;
+  const got = await P.textContent('.drop-item.is-done');
+  check('Handy: Datei wird ohne weiteren Klick gespeichert, kein Knopf pro Datei', dl.suggestedFilename() === 'video.mp4' && /Download gestartet: video\.mp4/.test(got) && (await P.$('.drop-file')) === null, got.slice(0, 90));
   const file = OUT + 'empfangen.bin';
   await dl.saveAs(file);
   check('Handy: gespeicherte Datei hat dieselbe SHA-256-Prüfsumme', crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') === sum, sum.slice(0, 16) + '…');
@@ -132,6 +169,45 @@ async function layout(pg, name) {
   await P.waitForFunction(() => document.querySelectorAll('.drop-item.is-done').length === 2, null, { timeout: 120000 });
   const mem = await D.evaluate(() => document.querySelectorAll('.drop-item.is-done').length);
   check('120 MB übertragen, beide Seiten fertig', mem === 2);
+  await P.waitForEvent('download', { timeout: 5000 }).catch(() => null);
+
+  // Mehrere Dateien zum Handy (kann nicht in Ordner schreiben, wie Safari und Firefox): ein ZIP, ein Download
+  const multi = { 'Foto 1.jpg': crypto.randomBytes(800000), 'Foto 2.jpg': crypto.randomBytes(1200000), 'Notiz äöü.txt': Buffer.from('Grüße'), 'leer.bin': Buffer.alloc(0) };
+  fs.writeFileSync(OUT + 'Foto 1.jpg', multi['Foto 1.jpg']);
+  const asFiles = Object.entries(multi).map(([name, buffer]) => ({ name, mimeType: 'application/octet-stream', buffer }));   // direkt aus dem Speicher, damit Umlaute im Namen sicher ankommen
+  [chooser] = await Promise.all([D.waitForEvent('filechooser'), D.click('.drop-peer__act .btn-primary')]);
+  await chooser.setFiles(asFiles);
+  await P.waitForSelector('.drop-item.is-ask');
+  check('Handy: eine Anfrage für alle vier Dateien, Hinweis auf das ZIP', /möchte 4 Dateien/.test(await P.textContent('.drop-item.is-ask')) && /als ein ZIP/.test(await P.textContent('.drop-item.is-ask')));
+  const dlZip = P.waitForEvent('download');
+  await P.click('.drop-ask .btn-primary');
+  const zd = await dlZip;
+  await zd.saveAs(OUT + 'mehrere.zip');
+  const zip = unzipStored(fs.readFileSync(OUT + 'mehrere.zip'));
+  check('Handy: genau ein Download, ein ZIP mit allen vier Dateien', /^Drop-.*\.zip$/.test(zd.suggestedFilename()) && Object.keys(zip).sort().join('|') === Object.keys(multi).sort().join('|'), zd.suggestedFilename() + ': ' + Object.keys(zip).join(', '));
+  check('Handy: Inhalt jeder Datei im ZIP stimmt (auch Umlaute im Namen und leere Datei)', Object.keys(multi).every(n => zip[n] && zip[n].equals(multi[n])));
+  await layout(P, 'handy-mehrere');
+
+  // Mehrere Dateien zum Rechner (Chrome/Edge): einzeln in den gewählten Ordner, ohne ZIP. Der Ordner wird einmal gewählt und gemerkt.
+  [chooser] = await Promise.all([P.waitForEvent('filechooser'), P.click('.drop-peer__act .btn-primary')]);
+  await chooser.setFiles(asFiles);
+  await D.waitForSelector('.drop-item.is-ask');
+  check('Rechner: Anfrage kündigt die Frage nach dem Ordner an', /fragt gleich einmal/.test(await D.textContent('.drop-item.is-ask')));
+  await D.click('.drop-ask .btn-primary');
+  await D.waitForSelector('.drop-item.is-done.is-in', { timeout: 60000 });
+  const inDir = await D.evaluate(readDir);
+  check('Rechner: alle vier Dateien einzeln im Ordner, Inhalt stimmt', Object.keys(multi).every(n => inDir[n] === crypto.createHash('sha256').update(multi[n]).digest('hex')), Object.keys(inDir).join(', '));
+  check('Rechner: Karte nennt den Ordner, Speicherort steht in der Seitenspalte', /Gespeichert im Ordner „Drop-Test“/.test(await D.textContent('.drop-item.is-done.is-in')) && /Drop-Test/.test(await D.textContent('.drop-save')));
+  [chooser] = await Promise.all([P.waitForEvent('filechooser'), P.click('.drop-peer__act .btn-primary')]);
+  await chooser.setFiles([OUT + 'Foto 1.jpg']);
+  await D.waitForSelector('.drop-item.is-ask');
+  check('Rechner: zweite Übertragung nennt den gemerkten Ordner', /Wird im Ordner „Drop-Test“ gespeichert/.test(await D.textContent('.drop-item.is-ask')));
+  await D.click('.drop-ask .btn-primary');
+  await D.waitForFunction(() => document.querySelectorAll('.drop-item.is-done.is-in').length === 2, null, { timeout: 60000 });
+  const inDir2 = await D.evaluate(readDir);
+  check('Rechner: gleicher Name überschreibt nichts, die neue Datei bekommt eine Nummer', Object.keys(inDir2).includes('Foto 1 (1).jpg') && inDir2['Foto 1.jpg'] === inDir['Foto 1.jpg'], Object.keys(inDir2).join(', '));
+  check('Rechner: Ordnerwahl kam genau einmal', (await D.evaluate(() => window.__picks)) === 1);
+  await layout(D, 'rechner-mehrere');
 
   // Ablehnen
   [chooser] = await Promise.all([D.waitForEvent('filechooser'), D.click('.drop-peer__act .btn-primary')]);

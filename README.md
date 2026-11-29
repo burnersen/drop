@@ -15,7 +15,8 @@
 - **Dateien:** mehrere auf einmal, per Auswahl oder Drag & Drop auf eine Geräte-Kachel. Mit Fortschritt, Tempo und Restzeit.
 - **Texte und Links:** schnell rüberschicken, drüben mit einem Klick in die Zwischenablage.
 - **Nichts kommt ungefragt:** Jede Datei erscheint beim Empfänger erst als Anfrage mit Name und Größe zum Annehmen oder Ablehnen.
-- **Große Dateien:** Chrome und Edge am Computer schreiben direkt auf die Festplatte, da zählt nur der freie Platz. Andere Browser sammeln im Arbeitsspeicher und warnen vorher, wenn es knapp werden könnte.
+- **Speichern als Ganzes:** Eine Übertragung wird immer komplett gespeichert, ohne Knopf pro Datei. Chrome und Edge fragen einmal nach einem Ordner, merken ihn sich und schreiben danach jede Datei direkt dorthin. Safari und Firefox laden eine einzelne Datei direkt in die Downloads, mehrere als ein ZIP.
+- **Große Dateien:** In Chrome und Edge zählt nur der freie Platz auf der Festplatte. Andere Browser sammeln im Arbeitsspeicher und warnen vorher, wenn es knapp werden könnte.
 - **Deutsch und Englisch**, hell und dunkel nach dem Gerät.
 
 ## Datenschutz: Was der Server sieht
@@ -62,6 +63,7 @@ Wer lieber von Hand entpackt: das ZIP aus dem Release nehmen und den Inhalt des 
 
 ## Grenzen
 
+- **Der Ordner „Downloads“ selbst** lässt sich in Chrome und Edge nicht als Speicherort wählen, das sperrt der Browser. Ein Unterordner darin (zum Beispiel `Downloads/Drop`) geht. Nach einem Neustart des Browsers fragt er beim nächsten Empfang eventuell einmal nach der Erlaubnis.
 - **Es gibt keinen Relay-Server.** In manchen Netzen (manche Mobilfunkanbieter, Firmennetze, Gast-WLANs) lassen sich zwei Geräte nicht direkt verbinden. Drop sagt das dann und bietet „Noch einmal versuchen“ an. Im selben WLAN klappt es praktisch immer.
 - **Sehr große Dateien** gehen sicher nur mit Chrome oder Edge am Computer als Empfänger. Am iPhone ist bei einigen hundert MB Schluss, weil Safari die Datei im Arbeitsspeicher sammeln muss.
 - **IPv4 und IPv6 gemischt:** Geht ein Gerät per IPv4 ins Netz und das andere per IPv6, finden sie sich nicht von selbst. Dann hilft ein Raum.
