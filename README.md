@@ -21,28 +21,6 @@
 - **Große Dateien:** In Chrome und Edge zählt nur der freie Platz auf der Festplatte. Andere Browser sammeln im Arbeitsspeicher und warnen vorher, wenn es knapp werden könnte.
 - **Deutsch und Englisch**, hell und dunkel nach dem Gerät.
 
-## Datenschutz: Was der Server sieht
-
-Dateien und Texte laufen **nie** über den Server. Sie gehen verschlüsselt über eine Direktverbindung von Browser zu Browser (WebRTC, `RTCDataChannel`).
-
-Der Server ist nur der Vermittler für den Verbindungsaufbau:
-
-| Was | Wie lange | Wozu |
-|---|---|---|
-| Kennung des Geräts (errechnet aus einem Token, das nur der Browser kennt), Geräteart („iPhone / Safari“), Name | höchstens 60 Sekunden nach dem letzten Lebenszeichen | damit sich Geräte sehen |
-| Prüfsumme der Adresse mit Tages-Salz (nie die Adresse selbst) | wie oben, die Prüfsumme wechselt jeden Tag | Geräte hinter demselben Anschluss landen in einer Lobby |
-| Nachrichten für den Verbindungsaufbau (SDP, ICE) | bis der Empfänger sie abholt, höchstens 60 Sekunden | damit zwei Browser zueinander finden |
-| Zähler für die Tempo-Bremse (nur als Prüfsumme) | höchstens eine Stunde | Schutz gegen Fluten |
-
-Keine Konten, keine Cookies, keine Tracker, keine fremden Skripte, keine Protokolle. Die Seite lädt nur eigene Dateien.
-
-Im Browser selbst (nicht auf dem Server) liegen das Token des Geräts, der Gerätename und in Chrome und Edge der gewählte Speicherordner. Andere Geräte sehen nur die Kennung, nie das Token, darum kann sich niemand als ein fremdes Gerät ausgeben.
-
-Zwei Dinge sollte man wissen:
-
-- Die Verbindung kommt zuerst nur über die Adressen im eigenen Netz zustande, ganz ohne fremde Server. Erst wenn das nach ein paar Sekunden nicht geklappt hat, fragt der Browser als Rückfallnetz öffentliche STUN-Server (Google und Cloudflare) nach der eigenen Adresse. Die sehen dann die IP-Adresse, aber nie Inhalte.
-- Die beiden Geräte sehen gegenseitig ihre IP-Adressen. Das liegt in der Natur einer Direktverbindung.
-
 ## Installieren
 
 Voraussetzung: Webspace mit **PHP 8.0 oder neuer** und der Erweiterung **pdo_sqlite** (bei fast jedem Hoster dabei), dazu **HTTPS**. Kein Node.js, kein Cronjob, kein Shell-Zugang, keine Dienste.
@@ -75,62 +53,13 @@ Wer lieber von Hand entpackt: das ZIP aus dem Release nehmen und den Inhalt des 
 - **IPv4 und IPv6 gemischt:** Geht ein Gerät per IPv4 ins Netz und das andere per IPv6, finden sie sich nicht. Meist hilft es, die Seite auf beiden Geräten über dieselbe Adresse zu öffnen.
 - **Die Seite muss offen bleiben**, solange etwas übertragen wird. Am iPhone hält Safari Seiten im Hintergrund an. Drop lässt darum den Bildschirm an, solange etwas läuft, und verbindet sich nach einer Pause von selbst neu.
 
-## Wie es funktioniert
+## Datenschutz in Kürze
 
-```
-Gerät A                         Server (PHP + SQLite)                      Gerät B
-   │   poll: „ich bin da“  ───────────▶  merkt sich A (60 s)                   │
-   │                                     merkt sich B  ◀──────────  poll       │
-   │   ◀───────  „B ist da“              „A ist da“  ──────────────────────▶   │
-   │   Angebot (SDP, ICE)  ───────────▶  reicht weiter  ───────────────────▶   │
-   │   ◀──────────────────────────────  reicht weiter  ◀──────────  Antwort    │
-   │                                                                           │
-   └════════════════  Direktverbindung, verschlüsselt (WebRTC)  ═══════════════┘
-                       Dateien und Texte, der Server ist raus
-```
+Dateien und Texte laufen **nie** über den Server, sondern verschlüsselt direkt von Browser zu Browser (WebRTC). Der Server vermittelt nur den Verbindungsaufbau und vergisst alles dazu nach höchstens 60 Sekunden. Keine Konten, keine Cookies, keine Tracker. Was genau der Server sieht: [Anleitung](ANLEITUNG.md#datenschutz-was-der-server-sieht).
 
-- **Kein Dauerlauf auf dem Server:** kurze Abfragen statt offener Verbindungen. Schnell (alle 1,5 Sekunden) nur während des Verbindungsaufbaus, alle 2 Sekunden, solange noch kein anderes Gerät da ist, danach alle 5 Sekunden, im Hintergrund alle 15.
-- **Kennung ohne Gedächtnis:** Der Browser würfelt einmal ein Token, der Server rechnet daraus per HMAC die Kennung. Gleiches Gerät, gleiche Kennung, darum gibt es keine Doppelgänger. Jeder Seitenaufruf trägt zusätzlich ein Kennzeichen, daran merken die anderen ein Neuladen und verbinden sich sofort frisch.
-- **Übertragung:** Pakete zu 16 KB mit Gegendruck (`bufferedamountlow`), dazu Bestätigungen vom Empfänger. So bleibt auch iOS Safari stabil und der Speicher läuft nicht voll.
-- **Schutz gegen Fluten:** Tempo-Bremse pro Adresse, Obergrenzen für Geräte pro Lobby, für wartende Nachrichten und deren Größe. Nachrichten gehen nur an Geräte, die man selbst sieht.
+## 📖 Mehr
 
-## Aufbau des Codes
-
-| Datei | Inhalt |
-|---|---|
-| `index.php` | einziger Einstieg, setzt die Version |
-| `app/lib.php` | alles auf dem Server: Einstellungen, Datenbank, Schutz, Vermittlung |
-| `app/page.php`, `app/en.php` | die Seite, englische Texte des Servers |
-| `assets/drop.js` | die App: Engine (Vermittlung, Verbindungen, Übertragung), Oberfläche, Selbsttest |
-| `assets/ui.js`, `assets/start.js` | Grundlage der Oberfläche (Bausteine, Dialoge, Aufruf an den Server), Start |
-| `assets/base.css`, `assets/drop.css`, `assets/en.js` | Stile, englische Texte der App |
-| `tools/build.php`, `tools/installer-template.php` | baut `drop-install.php` |
-| `tests/` | `run.php` (Funktionen), `smoke.php` (starten und aufrufen), `browser.js` (Playwright) |
-
-Keine Abhängigkeiten: kein Composer, kein npm, keine Frameworks.
-
-## Selbst bauen und prüfen
-
-```sh
-git clone https://github.com/burnersen/drop.git
-cd drop
-php tools/build.php
-```
-
-Danach liegt in `dist/` die fertige `drop-install.php`. Der Bau ist wiederholbar: Gleicher Quellcode ergibt Byte für Byte dieselbe Datei, vergleichbar über `SHA256SUMS` im Release.
-
-Einzeln:
-
-```sh
-php tests/run.php            # Vermittlung, Grenzen, Übersetzungen
-php tests/smoke.php          # startet Drop und ruft Seite und Schnittstelle auf
-php -S 127.0.0.1:8766 -t .   # lokal starten …
-node tests/browser.js        # … und im echten Browser prüfen (braucht Playwright)
-```
-
-## Herkunft
-
-Drop ist als Werkzeug der [Suchmaschine](https://github.com/burnersen/suchmaschine) entstanden (`!drop`) und läuft hier ohne sie. `assets/drop.js`, `assets/drop.css` und `assets/en.js` sind in beiden Projekten bis auf den Kopfkommentar gleich.
+**[Ausführliche Anleitung](ANLEITUNG.md):** Datenschutz im Detail, wie es funktioniert, Aufbau des Codes, selbst bauen und prüfen, Herkunft.
 
 ## Lizenz
 
@@ -149,4 +78,4 @@ Drop ist als Werkzeug der [Suchmaschine](https://github.com/burnersen/suchmaschi
 - **Install:** download `drop-install.php` from the [latest release](https://github.com/burnersen/drop/releases/latest), upload it, open it in the browser, click install. Needs PHP 8.0+ with pdo_sqlite and HTTPS. To update, run the new installer in the same directory.
 - **Self-test:** `?selftest=1` connects two devices on one page through the real signalling and verifies a test file with SHA-256.
 - **Limits:** same network only. There is no relay server, so guest Wi-Fi and some company networks that isolate devices cannot connect. Very large files need Chrome or Edge on a computer as the receiver.
-- **Build:** `php tools/build.php` runs all tests and writes `dist/drop-install.php`. No dependencies.
+- **Build:** `php tools/build.php` runs all tests and writes `dist/drop-install.php`. No dependencies. Details (German): [ANLEITUNG.md](ANLEITUNG.md).

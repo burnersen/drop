@@ -127,7 +127,7 @@ foreach ((array)glob($dist . '/drop-*.zip') as $old) @unlink($old);
 if (class_exists('ZipArchive')) {
     $zip = new ZipArchive();
     if ($zip->open($dist . '/' . $zipName, ZipArchive::CREATE) !== true) fail('ZIP konnte nicht angelegt werden.');
-    foreach (array_merge($files, ['README.md']) as $path) {
+    foreach (array_merge($files, ['README.md', 'ANLEITUNG.md']) as $path) {
         if (isset($generated[$path])) $zip->addFromString('drop/' . $path, $generated[$path]);
         elseif (is_file($root . '/' . $path)) $zip->addFile($root . '/' . $path, 'drop/' . $path);
     }
